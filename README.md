@@ -13,11 +13,11 @@
 
 🌟 This is the official repository of **ThinkMorph-MiHa**, with the code for training and evaluation.
 
-## 💥 News
+## News
 
 - **[2026.12]** The code is released. The paper, models and datasets will be linked here soon.
 
-## 👀 About ThinkMorph-MiHa
+## About ThinkMorph-MiHa
 
 People solve visual problems by imagining (mind) and by acting (hand), and move between the two. **ThinkMorph-MiHa** (Mind and Hand) is a single model that learns both: it can generate intermediate images itself or call tools that return images, and it switches to the other when one fails. It also learns to answer directly and to reason in text.
 
@@ -37,7 +37,7 @@ The model is trained from [BAGEL-7B-MoT](https://huggingface.co/ByteDance-Seed/B
 | 1. Supervised fine-tuning (MiHa-SFT) | 31,953 trajectories on 7,217 questions | `scripts/train_sft.sh` | `code/ThinkMorph/data/configs/miha_sft.yaml` |
 | 2. Reinforcement learning with a final-answer reward (MiHa-RL) | 12,178 questions | `scripts/train_rl.sh` | `code/UniRL/examples/unified_rl/miha_rl.yaml` |
 
-## 🔥 Quick Start
+## Quick Start
 
 ### 1. Set up the environments
 
@@ -79,7 +79,7 @@ python scripts/prepare_data.py rl  --release release --out data/rl
 
 The first command prepares the joint data of MiHa-SFT, the second the data of one task, and the third the RL questions. The tasks are `depth`, `frozen_lake`, `jigsaw` and `visual_search`.
 
-## 🚀 Training
+## Training
 
 ### Supervised fine-tuning
 
@@ -104,7 +104,7 @@ TOOL_PYTHON=$(conda run -n miha which python) scripts/train_rl.sh
 
 The script starts the tool services, then trains LoRA adapters with GRPO on a binary final-answer reward. Extra arguments override the config, for example `num_rollouts=50`. Checkpoints are written to `OUTPUT_DIR/checkpoints/checkpoint-<n>/checkpoint.pt`, and a rerun with the same `OUTPUT_DIR` continues from the newest one.
 
-## 📊 Evaluation
+## Evaluation
 
 ```bash
 conda activate miha
@@ -121,7 +121,7 @@ This runs VSP (navigation), V\*, HardBLINK, VisPuzzle and BLINK-J, sampling one 
 - To run some benchmarks only, name them: `scripts/eval.sh vstar blink_j`.
 - To score each route separately, add `-- --retry-routes tool_only,image_editing`, which resamples each question until every listed route has appeared.
 
-## 📁 Repository Structure
+## Repository Structure
 
 | Path | Content |
 |---|---|
@@ -132,7 +132,7 @@ This runs VSP (navigation), V\*, HardBLINK, VisPuzzle and BLINK-J, sampling one 
 | `code/ablation_switch_ratio/` | Ablation on the share of switching trajectories |
 | `code/scripts/` | Evaluation runner that `scripts/eval.sh` calls, with tests in `tests/` |
 
-## ✍️ Citation
+## Citation
 
 ```bibtex
 @article{wang2026miha,
@@ -142,10 +142,10 @@ This runs VSP (navigation), V\*, HardBLINK, VisPuzzle and BLINK-J, sampling one 
 }
 ```
 
-## 📄 License
+## License
 
 The code is under [Apache-2.0](LICENSE). Some vendored files keep their own terms, including DiT-derived utilities under CC BY-NC 4.0; see [third-party notices](THIRD_PARTY_NOTICES.md). Models and datasets carry their own terms.
 
-## 🙏 Acknowledgements
+## Acknowledgements
 
 This code builds on [BAGEL](https://github.com/ByteDance-Seed/Bagel), [ThinkMorph](https://github.com/ThinkMorph/ThinkMorph), [AdaReasoner](https://github.com/ssmisya/AdaReasoner) and [UniRL](https://github.com/Tencent-Hunyuan/UniRL).
