@@ -1,0 +1,17 @@
+unified_segments:
+  dataset_names:
+  - visual_search_tool_minio3_validation
+  image_mode: vit_only
+  enable_cfg: false
+  image_transform_args:
+    image_stride: 16
+    max_image_size: 384
+    min_image_size: 192
+  vit_image_transform_args:
+    image_stride: 14
+    max_image_size: 224
+    min_image_size: 224
+  is_mandatory: true
+  num_used_data:
+  - 6
+  weight: 1

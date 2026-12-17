@@ -1,0 +1,13 @@
+task_name: "unimmmu_maze"
+# Uni-MMMU Maze (lmms-lab-eval/UniMMMU maze/test-00000-of-00001.parquet, 150 questions) for Frozen Lake 10-01
+# checkpoints; see tool_server/unimmmu_eval.py. ADAEVAL_UNIMMMU_MAZE_DATASET may name a local copy of that parquet;
+# otherwise the pinned revision is fetched through the Hugging Face cache.
+dataset_path: "lmms-lab-eval/UniMMMU"
+dataset_type: "unique"
+num_sample: null
+generation_config:
+  max_length: 2048
+  # As vsp: the same checkpoints and protocol (the longest Frozen Lake 10-01 training turn is 1,409 tokens).
+  max_new_tokens: 4096
+  do_sample: false
+  temperature: 1.0

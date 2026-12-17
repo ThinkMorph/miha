@@ -1,0 +1,151 @@
+"""``sglang_diffusion`` engine config — wired by ``_target_``; the rollout actor"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from dataclasses import field as dc_field
+from typing import Any, Dict, Optional
+
+from omegaconf import SI
+
+from unirl.config.require import require
+from unirl.rollout.engine.base import BaseEngineConfig
+from unirl.rollout.engine.ports import ReservedPorts
+
+
+@dataclass(frozen=True)
+class SGLangDiffusionPorts(ReservedPorts):
+    """The ports one local-mode ``DiffGenerator`` spawn consumes."""
+
+    server_port: int
+    scheduler_port: int
+    master_port: int
+
+
+@dataclass
+class SGLangDiffusionEngineConfig(BaseEngineConfig):
+    """Configuration for the ``sglang_diffusion`` rollout engine."""
+
+    def make_engine(self, **deps: Any):
+        from unirl.rollout.engine.sglang_diffusion.engine import SGLangDiffusionRolloutEngine
+
+        return SGLangDiffusionRolloutEngine(config=self, **deps)
+
+    sampling: Any = dc_field(default_factory=lambda: SI("${sampling}"))
+
+    model_family: str = "sd3"
+
+    populate_conditions: bool = True
+
+    init_same_noise: bool = False
+
+    num_gpus: int = 1
+    tp_size: Optional[int] = None
+    sp_degree: Optional[int] = None
+
+    local_mode: bool = True
+    disable_autocast: bool = False
+
+    forward_batch_size: Optional[int] = None
+
+    host: Optional[str] = None
+    port: Optional[int] = None
+    scheduler_port: Optional[int] = None
+
+    engine_kwargs: Optional[Dict[str, Any]] = dc_field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.engine_kwargs is None:
+            self.engine_kwargs = {}
+
+        self.model_family = str(self.model_family).strip().lower()
+        from unirl.rollout.engine.sglang_diffusion.adapters import registered_adapters
+
+        valid_families = registered_adapters()
+        require(
+            self.model_family in valid_families,
+            f"SGLangDiffusionEngineConfig.model_family must be one of {set(valid_families)}; got {self.model_family!r}",
+        )
+
+        require(
+            self.num_gpus == 1,
+            f"SGLang diffusion supports one GPU per UniRL rollout worker; got num_gpus={self.num_gpus!r}",
+        )
+        require(
+            self.tp_size in (None, 1),
+            f"SGLang diffusion internal TP is unsupported; got tp_size={self.tp_size!r}",
+        )
+        require(
+            self.sp_degree in (None, 1),
+            f"SGLang diffusion internal SP is unsupported; got sp_degree={self.sp_degree!r}",
+        )
+        require(
+            self.forward_batch_size is None or self.forward_batch_size >= 1,
+            f"forward_batch_size must be >= 1 when set; got {self.forward_batch_size!r}",
+        )
+        require(
+            self.local_mode or (self.host is not None and self.scheduler_port is not None),
+            f"remote mode (local_mode=False) requires host and scheduler_port; "
+            f"got host={self.host!r}, scheduler_port={self.scheduler_port!r}",
+        )
+        require(
+            not self.local_mode or (self.port is None and self.scheduler_port is None),
+            f"local mode self-reserves its ports; remove port / scheduler_port from the "
+            f"config — they are silently ignored (the reserved set overrides them). "
+            f"got port={self.port!r}, scheduler_port={self.scheduler_port!r}",
+        )
+
+    def server_intent(
+        self,
+        *,
+        model_config: Any,
+        ports: Optional[SGLangDiffusionPorts],
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Spell this config (+ model config + reserved ports) as ServerArgs intent."""
+        intent: Dict[str, Any] = {}
+
+        intent.update(self.engine_kwargs)
+
+        if model_config.pretrained_model_ckpt_path:
+            intent["model_path"] = model_config.pretrained_model_ckpt_path
+        intent["num_gpus"] = self.num_gpus
+        if self.tp_size is not None:
+            intent["tp_size"] = self.tp_size
+        if self.sp_degree is not None:
+            intent["sp_degree"] = self.sp_degree
+        intent["disable_autocast"] = self.disable_autocast
+
+        if model_config.use_lora:
+            intent.setdefault("lora_merge_mode", "dynamic")
+            lora_targets = model_config.lora_target_modules
+            if lora_targets is not None:
+                intent["lora_target_modules"] = list(lora_targets)
+
+        if self.host is not None:
+            intent["host"] = self.host
+
+        if extra:
+            intent.update(extra)
+
+        for key in ("num_gpus", "tp_size", "sp_degree", "dp_size"):
+            require(
+                int(intent.get(key, 1)) == 1,
+                f"SGLang diffusion {key} must be 1 because UniRL runs one GPU per rollout worker; "
+                f"got {intent.get(key)!r}",
+            )
+
+        if ports is not None:
+            intent["port"] = ports.server_port
+            intent["scheduler_port"] = ports.scheduler_port
+            intent["master_port"] = ports.master_port
+        else:
+            if self.port is not None:
+                intent["port"] = self.port
+            if self.scheduler_port is not None:
+                intent["scheduler_port"] = self.scheduler_port
+
+        return intent
+
+
+__all__ = ["SGLangDiffusionEngineConfig", "SGLangDiffusionPorts"]

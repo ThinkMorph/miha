@@ -1,0 +1,205 @@
+"""``ImageAdapter`` — per-output-shape base adapter holding the conversion logic."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+from unirl.config.require import require
+from unirl.rollout.engine.sglang_diffusion import utils
+from unirl.rollout.engine.sglang_diffusion.adapters.base import ModelAdapter
+from unirl.rollout.engine.sglang_diffusion.backends import RawResult
+from unirl.types.primitives import Texts, primitive_modality_key
+from unirl.types.sample import Sample
+from unirl.types.sampling import DiffusionSamplingParams, is_forward_process
+from unirl.types.segments.latent import make_image_segment
+
+
+class ImageAdapter(ModelAdapter):
+    """Conversion for image-output families (SD3, FLUX, …). Default path end-to-end."""
+
+    segment_factory = staticmethod(make_image_segment)
+    squeeze_single_frame_4d: bool = True
+    pad_mask_to_embeds: bool = False
+
+    def build_inputs(self, sample: Sample, *, initial_noise: Any) -> Dict[str, Any]:
+        """Sealed template: validate, then merge the stage payloads in layer order."""
+        input_part = sample.parts[0]
+        gen_part = sample.frontier_gen_part(DiffusionSamplingParams)
+        # sealed validation (fail-fast gates survive any stage override)
+        text_prim = input_part.primitives.get("text")
+        if not isinstance(text_prim, Texts):
+            raise TypeError(
+                f"build_inputs: input Part.primitives['text'] must be Texts; got "
+                f"{type(text_prim).__name__ if text_prim is not None else 'None'}"
+            )
+        require(bool(text_prim.texts), "build_inputs: input Part.primitives['text'] must be non-empty")
+        require(bool(gen_part.sample_ids), "build_inputs: gen Part has no samples")
+
+        diffusion = gen_part.sampling_params
+        require(
+            diffusion.sigmas is not None,
+            "build_inputs: diffusion.sigmas must be pinned by the engine before conversion (see ensure_sample_sigmas).",
+        )
+        require(
+            diffusion.sigmas.shape[0] == diffusion.num_inference_steps + 1,
+            f"build_inputs: sigmas length {diffusion.sigmas.shape[0]} != "
+            f"num_inference_steps+1 ({diffusion.num_inference_steps + 1}).",
+        )
+
+        sampler_kwargs = diffusion.sampler_kwargs
+
+        neg_prompt = sampler_kwargs.get("negative_prompt")
+        return_neg_embeds = bool(sampler_kwargs.get("return_negative_prompt_embeds", False))
+        require(
+            neg_prompt is None or return_neg_embeds,
+            "build_inputs: sampler_kwargs.negative_prompt is set but "
+            "return_negative_prompt_embeds is not True — rollout would condition on "
+            "the negative prompt while replay uses zero negative embeds (silent GRPO "
+            "ratio mismatch). Set return_negative_prompt_embeds=True.",
+        )
+
+        sde_indices = sorted(diffusion.sde_indices) if diffusion.sde_indices is not None else None
+
+        kwargs: Dict[str, Any] = dict(sampler_kwargs)
+        kwargs.update(self.build_prompts(sample))
+        kwargs.update(self.build_sampling(sample, diffusion=diffusion))
+        kwargs.update(
+            {
+                "save_output": False,
+                "return_file_paths_only": False,
+                "return_trajectory_latents": True,
+                "return_trajectory_decoded": False,
+            }
+        )
+
+        # Request negative prompt embeds only when CFG is active.
+        if self.cfg.populate_conditions:
+            kwargs["return_prompt_embeds"] = True
+            if diffusion.guidance_scale > 1.0 and neg_prompt is not None:
+                kwargs["return_negative_prompt_embeds"] = True
+
+        # Key per-step SDE noise by sample ID to preserve within-group exploration.
+        if initial_noise is not None:
+            kwargs["initial_noise"] = initial_noise
+            if gen_part.sample_ids:
+                kwargs["denoise_seeds"] = list(gen_part.sample_ids)
+
+        # RawResult must use dit_trajectory; trajectory_latents omits x_T and is not output-sliced.
+        kwargs["rollout"] = True
+        kwargs["rollout_return_dit_trajectory"] = True
+        kwargs["return_trajectory_latents"] = True
+        if is_forward_process(sde_indices):
+            kwargs["rollout_sde_type"] = "ode"
+            kwargs["rollout_noise_level"] = diffusion.eta
+            kwargs["rollout_log_prob_no_const"] = True
+            kwargs["rollout_sde_step_indices"] = []
+        else:
+            require(
+                self._sde_label is not None,
+                "build_inputs: SDE mode requires an sde_label (resolved from the strategy)",
+            )
+            require(
+                diffusion.eta > 0.0,
+                f"build_inputs: SDE steps {sde_indices} require eta > 0; got eta={diffusion.eta!r}.",
+            )
+            kwargs["rollout_sde_type"] = self._sde_label
+            kwargs["rollout_noise_level"] = diffusion.eta
+            kwargs["rollout_log_prob_no_const"] = self._sde_log_prob_no_const
+            kwargs["rollout_sde_step_indices"] = sde_indices
+
+        return kwargs
+
+    def build_prompts(self, sample: Sample) -> Dict[str, Any]:
+        """Prompt payload: unique prompts + repeat count, recovered by lineage."""
+        gen_part = sample.frontier_gen_part(DiffusionSamplingParams)
+        prompts = sample.text_conditioning()[0].content.texts
+        unique_prompts, k = utils.deexpand_prompts_from_groups(prompts, gen_part.group_ids)
+        out: Dict[str, Any] = {
+            "prompt": unique_prompts if len(unique_prompts) > 1 else unique_prompts[0],
+        }
+        if k > 1:
+            out["num_outputs_per_prompt"] = k
+        return out
+
+    def build_sampling(self, sample: Sample, *, diffusion: Any) -> Dict[str, Any]:
+        """Sampling scalars + the σ schedule slice."""
+        return {
+            "num_inference_steps": diffusion.num_inference_steps,
+            "guidance_scale": diffusion.guidance_scale,
+            "height": diffusion.height,
+            "width": diffusion.width,
+            "num_frames": diffusion.num_frames,
+            "sigmas": diffusion.sigmas.detach().cpu().tolist()[:-1],
+            "seed": diffusion.seed if diffusion.seed is not None else 0,
+        }
+
+    def build_response(self, sample: Sample, raw: List[RawResult]) -> Sample:
+        require(bool(raw), "build_response: SGLang returned no results")
+        gen_part = sample.frontier_gen_part(DiffusionSamplingParams)
+        diffusion = gen_part.sampling_params
+        require(
+            diffusion.sigmas is not None,
+            "build_response: diffusion.sigmas must be set",
+        )
+
+        num_steps = diffusion.num_inference_steps
+        sde_indices = sorted(diffusion.sde_indices) if diffusion.sde_indices is not None else None
+        emit_native_logprob = not is_forward_process(sde_indices)
+
+        segment = self.build_segment(
+            sample,
+            raw,
+            num_steps=num_steps,
+            sde_indices=sde_indices,
+            emit_native_logprob=emit_native_logprob,
+        )
+        decoded = self.build_decoded(sample, raw)
+
+        conditions: Dict[str, Any] = {}
+        if self.cfg.populate_conditions:
+            conditions = self.build_condition(raw)
+
+        primitives = {primitive_modality_key(decoded): decoded} if decoded is not None else {}
+        return sample.with_filled_frontier(segment=segment, primitives=primitives, conditions=conditions)
+
+    def build_segment(
+        self,
+        sample: Sample,
+        results: List[RawResult],
+        *,
+        num_steps: int,
+        sde_indices: Optional[List[int]],
+        emit_native_logprob: bool,
+    ):
+        """Latent-trajectory stage: collect, gate the 5-D image-form shape, assemble."""
+        traj = utils.collect_trajectory_latents(results)
+        if traj.ndim != 5:
+            raise ValueError(
+                f"{self.model_family}: expected a 5-D image-form trajectory "
+                f"[B, T+1, C, H, W]; got rank {traj.ndim}, shape {tuple(traj.shape)}. "
+                f"Packed-trajectory families override build_segment."
+            )
+        return utils.build_latent_segment(
+            traj,
+            results=results,
+            expected_sigmas=sample.frontier_gen_part(DiffusionSamplingParams).sampling_params.sigmas,
+            num_steps=num_steps,
+            sde_indices=sde_indices,
+            emit_native_logprob=emit_native_logprob,
+            segment_factory=self.segment_factory,
+        )
+
+    def build_decoded(self, sample: Sample, results: List[RawResult]):
+        return utils.pack_decoded_images(results, squeeze_single_frame_4d=self.squeeze_single_frame_4d)
+
+    def build_condition(self, results: List[RawResult]) -> Dict[str, Any]:
+        text_cond, neg_text_cond = utils.fuse_text_conditions(results, allow_mask_pad=self.pad_mask_to_embeds)
+        out: Dict[str, Any] = {}
+        if text_cond is not None:
+            out["text"] = text_cond
+        if neg_text_cond is not None:
+            out["negative_text"] = neg_text_cond
+        return out
+
+
+__all__ = ["ImageAdapter"]

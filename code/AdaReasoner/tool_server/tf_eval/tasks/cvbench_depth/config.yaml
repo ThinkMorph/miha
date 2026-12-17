@@ -1,0 +1,9 @@
+task_name: "cvbench_depth"
+# CV-Bench 3D Depth (nyu-visionx/CV-Bench test_3d.parquet, the 600 Depth rows, two objects each); the CV-Bench prompt
+# with its choices, then the corpus format sentence. ADAEVAL_CVBENCH_DATASET may name a local copy of that parquet;
+# otherwise the pinned revision is fetched through the Hugging Face cache.
+dataset_path: "nyu-visionx/CV-Bench"
+dataset_type: "unique"
+num_sample: null
+generation_config:
+  max_length: 2048

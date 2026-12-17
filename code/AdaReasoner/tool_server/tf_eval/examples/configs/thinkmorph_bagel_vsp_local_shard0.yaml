@@ -1,0 +1,29 @@
+model_args:
+  model: thinkmorph_bagel
+  model_args:
+    base_model_path: /path/to/home/mllm/models/BAGEL-7B-MoT
+    checkpoint: /path/to/home/mllm/unified_toolcall/runs/ada_frozenlake_sft_8gpu/checkpoints/0000500
+    thinkmorph_root: /path/to/home/mllm/unified_toolcall/ThinkMorph
+    max_memory_per_gpu: 34GiB
+  batch_size: 1
+  max_rounds: 6
+  model_mode: general
+
+task_args:
+  task_name: vsp
+  num_shards: 3
+  shard_index: 0
+  tool_selection: Point,Draw2DPath
+  resume_from_ckpt:
+    vsp: /path/to/home/mllm/unified_toolcall/runs/adaeval_vsp_tool_eval/shard0/checkpoint.jsonl
+  save_to_ckpt:
+    vsp: /path/to/home/mllm/unified_toolcall/runs/adaeval_vsp_tool_eval/shard0/checkpoint.jsonl
+  middle_images_save_dir:
+    vsp: /path/to/home/mllm/unified_toolcall/runs/adaeval_vsp_tool_eval/shard0/images
+
+script_args:
+  verbosity: INFO
+  output_path: /path/to/home/mllm/unified_toolcall/runs/adaeval_vsp_tool_eval/shard0/metrics.jsonl
+  controller_addr: http://localhost:20001
+  if_use_tool: true
+  if_randomize_tool: false

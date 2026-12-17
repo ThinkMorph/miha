@@ -1,0 +1,17 @@
+task_name: "fsc147"
+# FSC-147 test (Ranjan et al. 2021, cvlab-stonybrook/LearningToCountEverything, MIT; 1190 images, one object class
+# each, ground truth = number of annotated points). Local copy: the isentropic/FSC147 Hugging Face mirror, whose
+# annotation_FSC147_384.json, Train_Test_Val_FSC_147.json and ImageClasses_FSC147.txt are byte-identical to the
+# official repository (checked 2026-10-17); only the test images were downloaded. ADAEVAL_FSC147_DATASET may name
+# another copy of the same directory.
+# User 2026-10-17: counts of 10 and more; test images with 10-50 points (703), counts above 50 left out.
+dataset_path: "/path/to/workspace/mllm/hf_cache/hub/datasets--isentropic--FSC147/snapshots/3e420cb6537e803dd6d4516623ce82a79c0317b8"
+count_min: 10
+count_max: 50
+# The first counting_sft_1012 question template (data_generation/counting/common.py QUESTION_TEMPLATES),
+# with the FSC-147 class name as written in ImageClasses_FSC147.txt.
+question_template: "How many {p} are there in the image?"
+dataset_type: "unique"
+num_sample: null
+generation_config:
+  max_length: 2048

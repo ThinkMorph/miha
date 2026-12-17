@@ -1,0 +1,18 @@
+unified_segments:
+  dataset_names:
+  - ada_frozenlake_validation
+  # Use the held-out 50 trajectories for validation-only visual understanding.
+  image_mode: vit_only
+  enable_cfg: false
+  image_transform_args:
+    image_stride: 16
+    max_image_size: 512
+    min_image_size: 256
+  vit_image_transform_args:
+    image_stride: 14
+    max_image_size: 392
+    min_image_size: 224
+  is_mandatory: false
+  num_used_data:
+  - 1
+  weight: 1

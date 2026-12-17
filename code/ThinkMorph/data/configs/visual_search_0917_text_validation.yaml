@@ -1,0 +1,19 @@
+# Text-only CoT; image settings match the 0917 comparison views.
+# 64 shards with one row group each; preserve all PIDs without row duplication.
+unified_segments:
+  dataset_names:
+  - visual_search_0917_text_validation
+  image_mode: vae_vit
+  enable_cfg: true
+  image_transform_args:
+    image_stride: 16
+    max_image_size: 384
+    min_image_size: 192
+  vit_image_transform_args:
+    image_stride: 14
+    max_image_size: 224
+    min_image_size: 224
+  is_mandatory: true
+  num_used_data:
+  - 64
+  weight: 1

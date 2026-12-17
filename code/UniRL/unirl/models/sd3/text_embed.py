@@ -1,0 +1,86 @@
+"""SD3TextEmbedStage — triple-encoder text → TextEmbedCondition."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+
+import torch
+
+from unirl.models.types.embedding import EmbedStage, embed_with_cpu_cache
+from unirl.types.conditions import TextEmbedCondition
+from unirl.types.primitives import Texts
+
+from .bundle import SD3Bundle
+
+
+class SD3TextEmbedStage(EmbedStage[Texts, TextEmbedCondition]):
+    """SD3 triple-encoder text → TextEmbedCondition stage."""
+
+    def __init__(
+        self,
+        bundle: SD3Bundle,
+        *,
+        max_sequence_length: int = 256,
+        clip_max_length: int = 77,
+    ) -> None:
+        self.bundle = bundle
+        self.max_sequence_length = max_sequence_length
+        self.clip_max_length = clip_max_length
+        self._cache: OrderedDict[str, TextEmbedCondition] = OrderedDict()
+
+    def embed(self, p: Texts) -> TextEmbedCondition:
+        """Encode prompts into a ``TextEmbedCondition``."""
+        return embed_with_cpu_cache(p.texts, self._cache, self._encode, device=self.bundle.device)
+
+    def _encode(self, uniq: list[str]) -> TextEmbedCondition:
+        bundle = self.bundle
+        device = bundle.device
+
+        clip1_inputs = bundle.tokenizer(
+            uniq,
+            padding="max_length",
+            max_length=self.clip_max_length,
+            truncation=True,
+            return_tensors="pt",
+        )
+        clip1_ids = clip1_inputs.input_ids.to(device)
+        with torch.no_grad():
+            clip1_out = bundle.text_encoder(clip1_ids, output_hidden_states=True)
+            pooled_1 = clip1_out.text_embeds
+            clip1_hidden = clip1_out.hidden_states[-2]
+
+        clip2_inputs = bundle.tokenizer_2(
+            uniq,
+            padding="max_length",
+            max_length=self.clip_max_length,
+            truncation=True,
+            return_tensors="pt",
+        )
+        clip2_ids = clip2_inputs.input_ids.to(device)
+        with torch.no_grad():
+            clip2_out = bundle.text_encoder_2(clip2_ids, output_hidden_states=True)
+            pooled_2 = clip2_out.text_embeds
+            clip2_hidden = clip2_out.hidden_states[-2]
+
+        pooled = torch.cat([pooled_1, pooled_2], dim=-1)
+
+        t5_inputs = bundle.tokenizer_3(
+            uniq,
+            padding="max_length",
+            max_length=self.max_sequence_length,
+            truncation=True,
+            return_tensors="pt",
+        )
+        t5_ids = t5_inputs.input_ids.to(device)
+        with torch.no_grad():
+            t5_out = bundle.text_encoder_3(t5_ids)
+            t5_embeds = t5_out.last_hidden_state
+
+        clip_merged = torch.cat([clip1_hidden, clip2_hidden], dim=-1)
+        clip_merged = torch.nn.functional.pad(clip_merged, (0, t5_embeds.shape[-1] - clip_merged.shape[-1]))
+        embeds = torch.cat([clip_merged, t5_embeds], dim=-2)
+
+        return TextEmbedCondition(embeds=embeds, pooled=pooled)
+
+
+__all__ = ["SD3TextEmbedStage"]

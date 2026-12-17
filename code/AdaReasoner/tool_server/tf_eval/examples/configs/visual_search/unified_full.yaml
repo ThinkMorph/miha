@@ -1,0 +1,38 @@
+model_args:
+  model: thinkmorph_bagel
+  model_args:
+    base_model_path: /path/to/shared/wxk/models/BAGEL-7B-MoT
+    checkpoint: /path/to/shared/wxk/unified_toolcall/runs/tool_gen_visual_search_sft_v1/checkpoints/best/model.safetensors
+    thinkmorph_root: /path/to/shared/wxk/unified_toolcall/ThinkMorph
+    max_memory_per_gpu: 78GiB
+    enable_image_generation: true
+    tool_prompt_protocol: unified
+    max_internal_image_rounds: 3
+    image_num_timesteps: 50
+    image_timestep_shift: 3.0
+    image_cfg_text_scale: 3.0
+    image_cfg_img_scale: 1.5
+    image_seed_base: 42
+  batch_size: 8
+  max_rounds: 6
+  model_mode: general
+
+task_args:
+  task_name: vstar,hrbench
+  tool_selection: Crop
+  resume_from_ckpt:
+    vstar: runs/adaeval_visual_search/unified_full/vstar.checkpoint.jsonl
+    hrbench: runs/adaeval_visual_search/unified_full/hrbench.checkpoint.jsonl
+  save_to_ckpt:
+    vstar: runs/adaeval_visual_search/unified_full/vstar.checkpoint.jsonl
+    hrbench: runs/adaeval_visual_search/unified_full/hrbench.checkpoint.jsonl
+  middle_images_save_dir:
+    vstar: runs/adaeval_visual_search/unified_full/images/vstar
+    hrbench: runs/adaeval_visual_search/unified_full/images/hrbench
+
+script_args:
+  verbosity: INFO
+  output_path: runs/adaeval_visual_search/unified_full/metrics.jsonl
+  controller_addr: null
+  if_use_tool: true
+  if_randomize_tool: false

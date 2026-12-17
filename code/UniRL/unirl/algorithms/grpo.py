@@ -1,0 +1,223 @@
+"""Stage-driven ``GRPO`` over a ``TextSegment``."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Dict, List, Mapping, Optional, Type
+
+import torch
+
+from unirl.config.require import require
+from unirl.types.conditions import Condition
+from unirl.types.loss_agg import parse_loss_agg_mode
+from unirl.types.segments.text import TextSegment
+
+from .base import (
+    AlgorithmStepResult,
+    BaseAlgorithmConfig,
+    StageAlgorithm,
+    aggregate_token_losses,
+    grpo_clip_loss,
+    prepare_ar_logp_anchor,
+    resolve_clip_range_from_schedule,
+    rollout_replay_k3,
+    rollout_replay_logp_absdiff,
+    typed_conditions,
+)
+
+
+@dataclass
+class GRPOConfig(BaseAlgorithmConfig):
+    stage_attr: str = "ar"
+    conditions_cls: str = ""
+    clip_range: float = 1e-4
+    clip_schedule: str = "constant"
+    old_logp_source: str = "rollout"
+    tis_cap: Optional[float] = None
+
+
+class GRPO(StageAlgorithm):
+    """GRPO over an AR ``TextSegment`` via ``ARStage.replay``."""
+
+    # Freeze π_old across updates, sourced from rollout or train-side replay.
+    supports_multi_update = True
+    # Preserve rollout values separately so engine-drift metrics remain valid.
+    anchor_fields = ("log_probs", "rollout_log_probs")
+
+    @property
+    def recomputes_anchor(self) -> bool:
+        return self.old_logp_source == "replay"
+
+    def __init__(
+        self,
+        *,
+        stage: Any = None,
+        pipeline: Any = None,
+        stage_attr: str = "ar",
+        clip_range: float = 1e-4,
+        clip_schedule: str = "constant",
+        clip_range_high: Optional[float] = None,
+        loss_agg_mode: str = "token-mean",
+        horizon: int = 8192,
+        conditions_cls: Optional[Type[Any]] = None,
+        old_logp_source: str = "rollout",
+        sampling_temperature: Optional[float] = None,
+        tis_cap: Optional[float] = None,
+    ) -> None:
+        super().__init__()
+        if stage is None and pipeline is None:
+            raise ValueError("GRPO: either `stage` or `pipeline` must be provided")
+        if stage is None:
+            stage = getattr(pipeline, stage_attr)
+        self.stage = stage
+        self.old_logp_source = str(old_logp_source).strip().lower()
+        require(
+            self.old_logp_source in ("rollout", "replay"),
+            f"GRPO: old_logp_source must be 'rollout' or 'replay'; got {old_logp_source!r}",
+        )
+        self.clip_range = float(clip_range)
+        self.clip_range_high = None if clip_range_high is None else float(clip_range_high)
+        self.clip_schedule = str(clip_schedule)
+        self.loss_agg_mode = parse_loss_agg_mode(loss_agg_mode, owner="GRPO").value
+        self.horizon = int(horizon)
+        self.conditions_cls = conditions_cls
+        # Truncated importance sampling (11-03; Yao et al. 2025, verl's rollout correction): each token's loss is
+        # weighted by min(pi_old / mu, tis_cap), mu being the probability the rollout drew it with. With
+        # old_logp_source=replay, pi_old is the training forward's, so this corrects both the decoder-vs-trainer
+        # numerics and the tokens a partial rollout drew under an earlier policy. None: no weight (as before).
+        self.tis_cap = None if tis_cap is None else float(tis_cap)
+        require(self.tis_cap is None or self.tis_cap >= 1.0, f"GRPO: tis_cap must be >= 1; got {tis_cap!r}")
+        if sampling_temperature is None:
+            from unirl.types.sampling import ARSamplingParams
+
+            sampling_temperature = ARSamplingParams.__dataclass_fields__["temperature"].default
+        self.sampling_temperature = float(sampling_temperature)
+
+    def prepare_segment(
+        self,
+        *,
+        conditions: Mapping[str, Condition],
+        segment: "TextSegment",
+    ) -> None:
+        """Freeze the selected rollout- or replay-sourced old-policy anchor."""
+        prepare_ar_logp_anchor(
+            stage=self.stage,
+            conditions=conditions,
+            segment=segment,
+            conditions_cls=self.conditions_cls,
+            old_logp_source=self.old_logp_source,
+            sampling_temperature=self.sampling_temperature,
+        )
+
+    def compute_loss_and_backward(
+        self,
+        *,
+        conditions: Mapping[str, Condition],
+        segment: "TextSegment",
+        advantages: torch.Tensor,
+        training_progress: float,
+        loss_scale: float,
+    ) -> AlgorithmStepResult:
+        if segment.tokens is None or segment.lengths is None or segment.log_probs is None:
+            return AlgorithmStepResult(loss=0.0, metrics={}, num_steps_or_tokens=0, has_backward=False)
+        if int(segment.tokens.shape[0]) == 0:
+            return AlgorithmStepResult(loss=0.0, metrics={}, num_steps_or_tokens=0, has_backward=False)
+
+        typed_conds = typed_conditions(conditions, self.conditions_cls)
+        new_logp = self.stage.replay(
+            typed_conds, segment=segment, temperature=self.sampling_temperature
+        )  # [total_tokens]
+        # old_logp = the frozen π_old anchor established by prepare_segment:
+        # the rollout log-prob by default, or a train-side replay under
+        # old_logp_source='replay'. Either way it stays frozen across all
+        # num_updates_per_batch steps (see the supports_multi_update comment).
+        old_logp = segment.log_probs.to(dtype=new_logp.dtype, device=new_logp.device)
+        if segment.token_advantages is not None:
+            adv_per_token = segment.token_advantages.detach().to(dtype=new_logp.dtype, device=new_logp.device)
+            if adv_per_token.shape != new_logp.shape:
+                raise ValueError(
+                    f"GRPO: token_advantages shape {tuple(adv_per_token.shape)} != log-prob shape "
+                    f"{tuple(new_logp.shape)}"
+                )
+        else:
+            adv_per_token = self._expand_advantages_to_tokens(
+                advantages, segment.lengths, dtype=new_logp.dtype, device=new_logp.device
+            )
+
+        clip_range = resolve_clip_range_from_schedule(self.clip_range, self.clip_schedule, training_progress)
+        clip_high = (
+            None
+            if self.clip_range_high is None
+            else resolve_clip_range_from_schedule(self.clip_range_high, self.clip_schedule, training_progress)
+        )
+        loss_per_elem, ratio_metrics = grpo_clip_loss(
+            new_logp=new_logp,
+            old_logp=old_logp,
+            advantages=adv_per_token,
+            clip_range=clip_range,
+            clip_range_high=clip_high,
+            mask=segment.loss_mask,
+        )
+        rollout_logp = (segment.rollout_log_probs if segment.rollout_log_probs is not None else segment.log_probs).to(
+            dtype=new_logp.dtype, device=new_logp.device
+        )
+        tis_metrics: Dict[str, Any] = {}
+        if self.tis_cap is not None:
+            raw_weight = torch.exp((old_logp - rollout_logp).detach().float())
+            weight = raw_weight.clamp(max=self.tis_cap).to(loss_per_elem.dtype)
+            loss_per_elem = loss_per_elem * weight
+            active = segment.loss_mask > 0 if segment.loss_mask is not None else torch.ones_like(weight, dtype=torch.bool)
+            if bool(active.any()):
+                tis_metrics = {
+                    "tis_weight_mean": float(raw_weight[active].mean().item()),
+                    "tis_capped_fraction": float((raw_weight[active] > self.tis_cap).float().mean().item()),
+                }
+
+        loss = aggregate_token_losses(
+            loss_per_elem,
+            lengths=segment.lengths,
+            loss_mask=segment.loss_mask,
+            loss_agg_mode=self.loss_agg_mode,
+            horizon=self.horizon,
+        )
+        (loss * loss_scale).backward()
+
+        metrics: Dict[str, Any] = {
+            "policy_loss": float(loss.detach().item()),
+            "clip_range": float(clip_range),
+            **rollout_replay_logp_absdiff(new_logp, rollout_logp, segment.loss_mask),
+            **rollout_replay_k3(new_logp, rollout_logp, segment.loss_mask),
+            **{k: float(v.item()) for k, v in ratio_metrics.items()},
+            **tis_metrics,
+        }
+        return AlgorithmStepResult(
+            loss=float(loss.detach().item()),
+            metrics=metrics,
+            num_steps_or_tokens=int(new_logp.shape[0]),
+            has_backward=True,
+        )
+
+    @staticmethod
+    def _expand_advantages_to_tokens(
+        advantages: torch.Tensor,
+        lengths: torch.Tensor,
+        *,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Expand per-sample ``advantages [B]`` to per-token ``[total_tokens]``."""
+        bs = int(advantages.shape[0])
+        if int(lengths.shape[0]) != bs:
+            raise ValueError(f"GRPO advantage expansion: advantages batch={bs} != lengths={int(lengths.shape[0])}")
+        chunks: List[torch.Tensor] = []
+        adv_cast = advantages.detach().to(dtype=dtype, device=device)
+        for k in range(bs):
+            n = int(lengths[k].item())
+            if n > 0:
+                chunks.append(adv_cast[k].expand(n))
+        if not chunks:
+            return torch.zeros(0, dtype=dtype, device=device)
+        return torch.cat(chunks, dim=0)
+
+
+__all__ = ["GRPO", "GRPOConfig"]

@@ -1,0 +1,8 @@
+task_name: "vispuzzle"
+dataset_path: "ThinkMorph/VisPuzzle"
+dataset_type: "unique"
+split: ["test"]
+num_sample: null
+generation_config:
+  max_length: 2048
+  temperature: 0.0

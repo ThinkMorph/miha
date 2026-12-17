@@ -1,0 +1,156 @@
+"""WAN21Bundle — concrete weights+params holder for WAN 2.1 T2V / I2V."""
+
+from __future__ import annotations
+
+import os
+from typing import Any, Optional
+
+import torch
+import torch.nn as nn
+
+from unirl.models.types.bundle import Bundle
+from unirl.models.types.meta_init import build_meta_init_transformer, resolve_meta_init_weights
+from unirl.utils.dtypes import parse_torch_dtype
+
+from .config import WAN21PipelineConfig
+
+
+class WAN21Bundle(Bundle):
+    """WAN 2.1 T2V / I2V bundle: transformer + VAE + UMT5 text encoder (+ optional CLIP vision tower for I2V)."""
+
+    def __init__(
+        self,
+        *,
+        transformer: nn.Module,
+        vae: Optional[nn.Module],
+        text_encoder: Optional[nn.Module],
+        tokenizer: Optional[Any],
+        dtype: torch.dtype,
+        device: torch.device,
+        pretrained_path: str,
+        max_sequence_length: int,
+        vision_encoder: Optional[nn.Module] = None,
+        image_processor: Optional[Any] = None,
+    ) -> None:
+        super().__init__()
+        self.transformer = transformer
+        self.vae = vae
+        self.text_encoder = text_encoder
+        self.tokenizer = tokenizer
+        self.dtype = dtype
+        self.device = device
+        self.pretrained_path = pretrained_path
+        self.max_sequence_length = max_sequence_length
+        self.vision_encoder = vision_encoder
+        self.image_processor = image_processor
+
+    @property
+    def uses_clip_vision(self) -> bool:
+        """True iff the bundle loaded a CLIP vision tower (I2V path)."""
+        return self.vision_encoder is not None
+
+    @classmethod
+    def from_config(cls, config: WAN21PipelineConfig) -> "WAN21Bundle":
+        """Load all WAN 2.1 components from a HuggingFace checkpoint."""
+        from diffusers import WanTransformer3DModel
+        from transformers import AutoTokenizer, UMT5EncoderModel
+
+        path = config.pretrained_model_ckpt_path
+        vae_path = config.vae_ckpt_path or path
+        te_path = config.text_encoder_ckpt_path or path
+
+        device = config.device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if isinstance(device, str):
+            device = torch.device(device)
+
+        dtype = parse_torch_dtype(config.model_precision, field_name="model_precision")
+        vae_raw = config.vae_dtype if config.vae_dtype is not None else config.model_precision
+        vae_dtype = parse_torch_dtype(vae_raw, field_name="vae_dtype")
+        te_raw = config.text_encoder_dtype if config.text_encoder_dtype is not None else config.model_precision
+        te_dtype = parse_torch_dtype(te_raw, field_name="text_encoder_dtype")
+
+        meta_init_state = None
+        if config.meta_init_transformer:
+            transformer_weights_path = resolve_meta_init_weights(path, component="transformer")
+            # Preserve WanRotaryPosEmbed buffers across meta initialization.
+            transformer_config = WanTransformer3DModel.load_config(path, subfolder="transformer")
+            transformer, meta_init_state = build_meta_init_transformer(
+                lambda: WanTransformer3DModel.from_config(transformer_config), dtype=dtype
+            )
+        else:
+            transformer = WanTransformer3DModel.from_pretrained(path, subfolder="transformer", torch_dtype=dtype)
+            transformer = transformer.to(device, dtype=dtype)
+
+        vae: Optional[nn.Module] = None
+        if config.load_vae:
+            from .wan_video_vae import WanVideoVAE
+
+            vae_src = vae_path
+            if not os.path.isdir(vae_src):
+                from huggingface_hub import snapshot_download
+
+                vae_src = snapshot_download(repo_id=vae_src, allow_patterns=["vae/*"])
+
+            vae = (
+                WanVideoVAE.load_from_diffusers(
+                    vae_src,
+                    use_nested_grad_checkpoint=True,
+                    use_act_grad_only_conv=True,
+                )
+                .to(device=device, dtype=vae_dtype)
+                .eval()
+            )
+            vae.requires_grad_(False)
+
+        text_encoder: Optional[nn.Module] = None
+        tokenizer: Optional[Any] = None
+        if config.load_text_encoder:
+            text_encoder = (
+                UMT5EncoderModel.from_pretrained(te_path, subfolder="text_encoder", torch_dtype=te_dtype)
+                .to(device)
+                .eval()
+            )
+            text_encoder.requires_grad_(False)
+            tokenizer = AutoTokenizer.from_pretrained(te_path, subfolder="tokenizer")
+
+        raw_image_dim = transformer.config.image_dim
+        image_dim = 0 if raw_image_dim is None else int(raw_image_dim)
+        vision_encoder: Optional[nn.Module] = None
+        image_processor: Optional[Any] = None
+        if image_dim > 0:
+            from transformers import CLIPImageProcessor, CLIPVisionModel
+
+            ie_path = config.image_encoder_ckpt_path or path
+            vision_encoder = (
+                CLIPVisionModel.from_pretrained(ie_path, subfolder="image_encoder", torch_dtype=dtype).to(device).eval()
+            )
+            vision_encoder.requires_grad_(False)
+            image_processor = CLIPImageProcessor.from_pretrained(ie_path, subfolder="image_processor")
+        elif config.image_encoder_ckpt_path is not None:
+            raise ValueError(
+                "WAN21Bundle.from_config: image_encoder_ckpt_path="
+                f"{config.image_encoder_ckpt_path!r} was set, but the transformer "
+                "checkpoint declares image_dim=0 (T2V). Either point "
+                "pretrained_model_ckpt_path at an I2V checkpoint or clear "
+                "image_encoder_ckpt_path."
+            )
+
+        bundle = cls(
+            transformer=transformer,
+            vae=vae,
+            text_encoder=text_encoder,
+            tokenizer=tokenizer,
+            dtype=dtype,
+            device=device,
+            pretrained_path=path,
+            max_sequence_length=config.max_sequence_length,
+            vision_encoder=vision_encoder,
+            image_processor=image_processor,
+        )
+        if config.meta_init_transformer:
+            bundle._transformer_weights_path = transformer_weights_path
+            bundle._meta_init_state = meta_init_state
+        return bundle
+
+
+__all__ = ["WAN21Bundle"]

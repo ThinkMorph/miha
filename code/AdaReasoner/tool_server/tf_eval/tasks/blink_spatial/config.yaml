@@ -1,0 +1,10 @@
+task_name: "blink_spatial"
+dataset_path: BLINK-Benchmark/BLINK
+dataset_config: "Spatial_Relation"
+split: "val"  # test answers are hidden upstream; val carries gold labels
+dataset_type: "unique" # Custom load logic, as for vstar
+generation_config:
+  max_new_tokens: 4096
+  temperature: 0
+  do_sample: false
+  num_beams: 1

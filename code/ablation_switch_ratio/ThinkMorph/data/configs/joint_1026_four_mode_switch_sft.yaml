@@ -1,0 +1,108 @@
+# Joint four-task SFT 10-26 (FL, Visual Search, Depth, Jigsaw ViT 224): five route pools of data/unified/joint_sft_1026.
+# Transforms and cfg as the four single-task unified runs; exact epochs over the
+# whole budget (one exact epoch = 155,776 rows = 2,434 steps of 64); FourModePackedDataset sets the quotas.
+answer_only:
+  dataset_type: unified_segments
+  dataset_names:
+  - joint_1026_answer_only_train
+  image_mode: vae_vit
+  enable_cfg: true
+  image_transform_args:
+    image_stride: 16
+    max_image_size: 384
+    min_image_size: 192
+  vit_image_transform_args:
+    image_stride: 14
+    max_image_size: 224
+    min_image_size: 224
+  is_mandatory: false
+  cycle_shuffle: true
+  row_level_pool: true
+  exact_epoch: true
+  num_used_data:
+  - 1
+  weight: 1
+text_only:
+  dataset_type: unified_segments
+  dataset_names:
+  - joint_1026_text_only_train
+  image_mode: vae_vit
+  enable_cfg: true
+  image_transform_args:
+    image_stride: 16
+    max_image_size: 384
+    min_image_size: 192
+  vit_image_transform_args:
+    image_stride: 14
+    max_image_size: 224
+    min_image_size: 224
+  is_mandatory: false
+  cycle_shuffle: true
+  row_level_pool: true
+  exact_epoch: true
+  num_used_data:
+  - 1
+  weight: 1
+tool_only:
+  dataset_type: unified_segments
+  dataset_names:
+  - joint_1026_tool_only_train
+  image_mode: vae_vit
+  enable_cfg: true
+  image_transform_args:
+    image_stride: 16
+    max_image_size: 384
+    min_image_size: 192
+  vit_image_transform_args:
+    image_stride: 14
+    max_image_size: 224
+    min_image_size: 224
+  is_mandatory: false
+  cycle_shuffle: true
+  row_level_pool: true
+  exact_epoch: true
+  num_used_data:
+  - 1
+  weight: 1
+generation_only:
+  dataset_type: unified_segments
+  dataset_names:
+  - joint_1026_generation_only_train
+  image_mode: vae_vit
+  enable_cfg: true
+  image_transform_args:
+    image_stride: 16
+    max_image_size: 384
+    min_image_size: 192
+  vit_image_transform_args:
+    image_stride: 14
+    max_image_size: 224
+    min_image_size: 224
+  is_mandatory: false
+  cycle_shuffle: true
+  row_level_pool: true
+  exact_epoch: true
+  num_used_data:
+  - 1
+  weight: 1
+tool_generation_switch:
+  dataset_type: unified_segments
+  dataset_names:
+  - joint_1026_tool_generation_switch_train
+  image_mode: vae_vit
+  enable_cfg: true
+  image_transform_args:
+    image_stride: 16
+    max_image_size: 384
+    min_image_size: 192
+  vit_image_transform_args:
+    image_stride: 14
+    max_image_size: 224
+    min_image_size: 224
+  is_mandatory: false
+  cycle_shuffle: true
+  row_level_pool: true
+  exact_epoch: true
+  num_used_data:
+  - 1
+  weight: 1

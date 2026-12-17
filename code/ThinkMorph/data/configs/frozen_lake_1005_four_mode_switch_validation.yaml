@@ -1,0 +1,79 @@
+# Five physical route pools; exact_epoch partitions by actual per-rank schedule counts.
+# FourModePackedDataset requires total train rows %16 == 0 and validation rows %8 == 0 for 4 ranks x 2 slots.
+answer_only:
+  image_mode: vae_vit
+  enable_cfg: false
+  image_transform_args: &id001
+    image_stride: 16
+    max_image_size: 384
+    min_image_size: 192
+  vit_image_transform_args: &id002
+    image_stride: 14
+    max_image_size: 224
+    min_image_size: 224
+  cycle_shuffle: true
+  row_level_pool: true
+  num_used_data: &id003
+  - 1
+  weight: 1
+  dataset_type: unified_segments
+  dataset_names:
+  - frozen_lake_1005_four_mode_switch_answer_only_validation
+  is_mandatory: false
+  exact_epoch: true
+text_only:
+  image_mode: vae_vit
+  enable_cfg: false
+  image_transform_args: *id001
+  vit_image_transform_args: *id002
+  cycle_shuffle: true
+  row_level_pool: true
+  num_used_data: *id003
+  weight: 1
+  dataset_type: unified_segments
+  dataset_names:
+  - frozen_lake_1005_four_mode_switch_text_only_validation
+  is_mandatory: false
+  exact_epoch: true
+tool_only:
+  image_mode: vae_vit
+  enable_cfg: false
+  image_transform_args: *id001
+  vit_image_transform_args: *id002
+  cycle_shuffle: true
+  row_level_pool: true
+  num_used_data: *id003
+  weight: 1
+  dataset_type: unified_segments
+  dataset_names:
+  - frozen_lake_1005_four_mode_switch_tool_only_validation
+  is_mandatory: false
+  exact_epoch: true
+generation_only:
+  image_mode: vae_vit
+  enable_cfg: false
+  image_transform_args: *id001
+  vit_image_transform_args: *id002
+  cycle_shuffle: true
+  row_level_pool: true
+  num_used_data: *id003
+  weight: 1
+  dataset_type: unified_segments
+  dataset_names:
+  - frozen_lake_1005_four_mode_switch_generation_only_validation
+  is_mandatory: false
+  exact_epoch: true
+tool_generation_switch:
+  image_mode: vae_vit
+  enable_cfg: false
+  image_transform_args: *id001
+  vit_image_transform_args: *id002
+  cycle_shuffle: true
+  row_level_pool: true
+  num_used_data: *id003
+  weight: 1
+  dataset_type: unified_segments
+  dataset_names:
+  - frozen_lake_1005_four_mode_switch_tool_generation_switch_validation
+  is_mandatory: false
+  exact_epoch: true

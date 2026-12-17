@@ -1,0 +1,132 @@
+"""v2 full-weight checkpoint-path sync (COLOCATE, single-node)."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import time
+from typing import Any, Dict, Optional
+
+from unirl.distributed.group.dispatch import Dispatch, distributed
+from unirl.distributed.weight_sync.full.base import FullWeightSync
+from unirl.utils.run_id import resolve_run_id
+
+
+class CheckpointWeightSync(FullWeightSync):
+    """Colocate full-weight sync via a torch.save checkpoint file."""
+
+    def __init__(
+        self,
+        *,
+        backend: Any,
+        rollout: Any,
+        sync_dir: str = "/tmp/unirl_fastvideo_weight_sync",
+        run_id: Optional[str] = None,
+        wait_timeout_s: float = 1200.0,
+        flush_cache: bool = True,
+        lora_merged: bool = False,
+        adapter_name: Optional[str] = None,
+        name_remap: Optional[Dict[str, Optional[str]]] = None,
+        track_prefix: str = "",
+        wire_dtype: Any = None,
+    ) -> None:
+        super().__init__(
+            backend=backend,
+            flush_cache=flush_cache,
+            lora_merged=lora_merged,
+            adapter_name=adapter_name,
+            name_remap=name_remap,
+            track_prefix=track_prefix,
+            wire_dtype=wire_dtype,
+        )
+        self.version = 0
+        self._rollout = rollout  # local engine sibling (colocate)
+        scope = self._track_prefix or type(rollout).__name__
+        scope = re.sub(r"[^A-Za-z0-9_.-]+", "_", scope).strip("._") or "default"
+        self._dir = os.path.join(str(sync_dir), resolve_run_id(run_id), scope)
+        self._wait_timeout_s = float(wait_timeout_s)
+
+    @distributed(dispatch_mode=Dispatch.BROADCAST)
+    def sync(self) -> None:
+        """Publish the full weights to a file and load it into the local engine."""
+        import torch
+
+        version = self.version
+        path = os.path.join(self._dir, f"weights_v{version}.pt")
+        marker = path + ".ready"
+
+        if self._my_rank == 0:
+            os.makedirs(self._dir, exist_ok=True)
+            for stale in (path, path + ".tmp", marker, marker + ".tmp"):
+                try:
+                    os.remove(stale)
+                except FileNotFoundError:
+                    pass
+            self._cleanup_old_versions(version)
+
+        state_dict: Dict[str, torch.Tensor] = {}
+        for name, tensor in self._iter_full_tensors():
+            if self._my_rank == 0:
+                state_dict[name] = tensor.detach().to("cpu", copy=True)
+
+        if self._my_rank == 0:
+            tmp = path + ".tmp"
+            torch.save(state_dict, tmp)
+            os.replace(tmp, path)
+            marker_tmp = marker + ".tmp"
+            with open(marker_tmp, "w") as fh:
+                fh.write(f"version={version}\npath={path}\n")
+            os.replace(marker_tmp, marker)
+            del state_dict
+
+        self._wait_for_marker(marker, path)
+        self._rollout.update_weights_from_path(path, track_prefix=self._track_prefix)
+
+        self.version += 1
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def _cleanup_old_versions(self, publishing_version: int) -> None:
+        """Keep only the version being published and the last good fallback."""
+        keep = {publishing_version, max(0, publishing_version - 1)}
+        pattern = re.compile(r"^weights_v(\d+)\.pt(?:\..*)?$")
+        try:
+            entries = list(os.scandir(self._dir))
+        except FileNotFoundError:
+            return
+        for entry in entries:
+            match = pattern.match(entry.name)
+            if match is None or int(match.group(1)) in keep:
+                continue
+            try:
+                os.remove(entry.path)
+            except FileNotFoundError:
+                pass
+
+    def _wait_for_marker(self, marker: str, checkpoint_path: str) -> None:
+        t0 = time.time()
+        while not (os.path.exists(marker) and os.path.exists(checkpoint_path)):
+            if time.time() - t0 > self._wait_timeout_s:
+                raise TimeoutError(
+                    f"CheckpointWeightSync: checkpoint publication not ready after "
+                    f"{self._wait_timeout_s}s: path={checkpoint_path}, marker={marker}"
+                )
+            time.sleep(0.2)
+
+    @distributed(dispatch_mode=Dispatch.BROADCAST)
+    def cleanup(self) -> None:
+        """Remove this run's checkpoint namespace during trainer teardown."""
+        if self._my_rank != 0:
+            return
+        shutil.rmtree(self._dir, ignore_errors=True)
+        parent = os.path.dirname(self._dir)
+        root = os.path.dirname(parent)
+        for directory in (parent, root):
+            try:
+                os.rmdir(directory)
+            except OSError:
+                pass
+
+
+__all__ = ["CheckpointWeightSync"]

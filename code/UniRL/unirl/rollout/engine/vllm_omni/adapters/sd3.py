@@ -1,0 +1,99 @@
+"""SD3.5 family: output sub-adapter + the ``sd3_t2i`` modality class."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List
+
+import torch
+
+from unirl.rollout.engine.vllm_omni.adapters.base import ModelAdapter, register_adapter
+from unirl.rollout.engine.vllm_omni.adapters.dit import DitInputAdapter, DitOutputAdapter
+from unirl.rollout.engine.vllm_omni.backends import GenerateCall, OmniRawResult
+from unirl.rollout.engine.vllm_omni.pipelines._shared.interception import read_captures
+from unirl.rollout.engine.vllm_omni.utils import collect_dit_outputs
+from unirl.types.conditions.text import TextEmbedCondition
+from unirl.types.sample import Sample
+from unirl.types.sampling import DiffusionSamplingParams
+
+
+class Sd3OutputAdapter(DitOutputAdapter):
+    """Single diffusion-Part response with SD3 text-capture conditions."""
+
+    def build_conditions(self, sample: Sample, per_request: List[List[OmniRawResult]]) -> Dict[str, Any]:
+        """Concat the per-request SD3 ``text_capture`` dicts into one condition."""
+        diff_outputs, _, _ = collect_dit_outputs(
+            per_request, final_output_type=self.final_output_type, stage_id=self.stage_id, modality=self.modality
+        )
+
+        captures = [read_captures(d).get("text_capture") for d in diff_outputs]
+        if any(c is None for c in captures):
+            raise RuntimeError(
+                "build_response: SD3 rollout returned no 'text_capture' on "
+                "the output envelope's unirl metadata. Check that "
+                "RLStableDiffusion3Pipeline._install_encode_prompt_hook ran "
+                "in every DiT worker — the subclass swap may not have taken "
+                "effect (verify custom_pipeline_args.pipeline_class in the "
+                "deploy config)."
+            )
+
+        embeds = torch.cat([c["prompt_embeds"] for c in captures], dim=0)
+        pooled = torch.cat([c["pooled_prompt_embeds"] for c in captures], dim=0)
+        segment_batch = 0
+        for diff_out in diff_outputs:
+            traj = diff_out.trajectory_latents
+            if traj is not None:
+                segment_batch += int(traj.shape[0])
+        if segment_batch:
+            capture_batch = int(embeds.shape[0])
+            if segment_batch % capture_batch != 0:
+                raise RuntimeError(
+                    f"SD3 text_capture batch {capture_batch} does not divide trajectory batch {segment_batch}."
+                )
+            factor = segment_batch // capture_batch
+            if factor > 1:
+                embeds = embeds.repeat_interleave(factor, dim=0)
+                pooled = pooled.repeat_interleave(factor, dim=0)
+        n_samples = len(sample.frontier_gen_part(DiffusionSamplingParams).sample_ids)
+        if int(embeds.shape[0]) != n_samples:
+            raise RuntimeError(
+                f"SD3 text condition batch {int(embeds.shape[0])} != diffusion sample count {n_samples}."
+            )
+        text_cond = TextEmbedCondition(embeds=embeds, pooled=pooled, attn_mask=None)
+        return {"text": text_cond}
+
+
+@register_adapter("sd3_t2i")
+class Sd3T2iAdapter(ModelAdapter):
+    """SD3.5-medium text → image (single diffusion stage, TP=1)."""
+
+    deploy_config = "sd35_t2i_rl.yaml"
+    omni_mode = "text-to-image"
+    needs_driver_tokenizer = False
+    packs_groups = True
+
+    def __init__(self, config: Any, model_config: Any, *, strategy: Any = None, tokenize_fn: Any = None) -> None:
+        super().__init__(config, model_config, strategy=strategy, tokenize_fn=tokenize_fn)
+        self.input_adapter = DitInputAdapter(self.modality)
+        self.output_adapter = Sd3OutputAdapter(self.modality)
+
+    def validate_request(self, sample: Sample) -> None:
+        if sample.has_image_input():
+            raise ValueError(
+                f"modality={self.modality!r} rejects image-bearing requests; use an image-conditioned modality instead."
+            )
+
+    def build_inputs(self, sample: Sample) -> List[GenerateCall]:
+        grouped_texts, spp = self.input_adapter.build_grouped_texts(sample)
+        diff_params = sample.frontier_gen_part(DiffusionSamplingParams).sampling_params
+        neg = diff_params.sampler_kwargs.get("negative_prompt")
+        negative_prompt = "" if neg is None else neg
+        prompts = [{"prompt": text, "negative_prompt": negative_prompt} for text in grouped_texts]
+        sampling = self.input_adapter.build_sampling(sample)
+        sampling[0].kwargs["num_outputs_per_prompt"] = spp
+        return [GenerateCall(prompts=prompts, sampling=sampling)]
+
+    def build_response(self, sample: Sample, per_request: List[List[OmniRawResult]]) -> Sample:
+        return self.output_adapter.build(sample, per_request)
+
+
+__all__ = ["Sd3OutputAdapter", "Sd3T2iAdapter"]

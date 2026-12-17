@@ -1,0 +1,40 @@
+#!/usr/bin/env python
+"""UniRL SFT training entry point (Hydra-native)."""
+
+from __future__ import annotations
+
+import hydra
+from omegaconf import DictConfig
+
+from unirl.trainer.sft import SFTTrainer
+
+
+@hydra.main(version_base=None, config_path="../examples", config_name="sft/qwen3_sft")
+def main(cfg: DictConfig) -> None:
+    trainer = SFTTrainer(
+        cfg=cfg,
+        batch_size=cfg.batch_size,
+        bundle_cfg=cfg.bundle,
+        pipeline_cfg=cfg.pipeline,
+        backend_cfg=cfg.backend,
+        algorithm_cfg=cfg.algorithm,
+        stack_cfg=cfg.stack,
+        track_builder_cfg=cfg.track_builder,
+        data_source_cfg=cfg.data_source,
+        logging_cfg=cfg.get("logging"),
+        eval_interval=cfg.get("eval_interval", 0),
+        eval_batch_size=cfg.get("eval_batch_size", 8),
+        eval_num_samples=cfg.get("eval_num_samples", -1),
+        prefetch_next_batch=cfg.get("prefetch_next_batch", False),
+    )
+    trainer.train(
+        num_steps=cfg.get("num_steps", 100),
+        save_interval=cfg.get("save_interval", 0),
+        save_dir=cfg.get("save_dir"),
+        load_dir=cfg.get("load_dir"),
+        save_mode=cfg.get("save_mode", "auto"),
+    )
+
+
+if __name__ == "__main__":
+    main()

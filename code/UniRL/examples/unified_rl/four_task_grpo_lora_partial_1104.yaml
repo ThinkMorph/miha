@@ -1,0 +1,254 @@
+# @package _global_
+# Four-task RL with the 11-03/11-04 rollout optimizations; 11-04 (user): continues the 11-02 run from its
+# checkpoint-50 (runs/rl_1031/rl_1104/gpu_session.sh). The 11-04 to 11-09 changes of the last five items
+# (fast_decode, the batched_sampling fix, context_cache_gib, fast_draw, lora_addmm) were checked on one-GPU rollouts,
+# not yet in a training run. As four_task_grpo_lora_1102.yaml except:
+#   - rollout.pipeline_rows: every trajectory runs its own rounds, tool calls (Point on a thread pool) and images,
+#     with no barrier between rounds (rollout/engine/adaeval/pipeline.py; same draws per trajectory as the 11-02 path);
+#   - rollout.partial_rollout: a step admits batch_size = 32 new questions into a pool the four workers take from
+#     whenever they have a free slot, and ends once 16 groups are complete with rewards that differ (DAPO dynamic
+#     sampling); at most 28 groups are started and unfinished at once (open_cap); trajectories still running are held
+#     mid-round (stop_mode keep: KV to host memory) and go on next step; a group unfinished 3 steps after its first
+#     claimed row is dropped (rollout/engine/adaeval/partial.py);
+#   - rollout.image_preempt swap: an image batch runs at once, the decoding rows' KV swapped to host memory meanwhile,
+#     instead of waiting for the texts to drain;
+#   - rollout.batched_sampling: plain sampled rows drawn together;
+#   - rollout.lazy_cfg_contexts, partial_rollout.stop_wait_images (11-04): see below;
+#   - rollout.kv_page_size 256 (11-04, after two runs ran out of memory in the padded KV cache): KV in 256-token pages
+#     taken as rows grow; a full pool swaps the last joined rows to host memory instead of failing them;
+#   The settings are the best of a scheduling simulation: ~150
+#   useful groups an hour against 77 for the 11-02 settings (simulated, cost constants fitted to the 11-02 run).
+#   - algorithm.tis_cap 2: truncated importance sampling on pi_old / mu for the tokens drawn by an earlier policy;
+#   - reward.backend.config.visual_search_answer_keys: the 127 sentence-answer Visual Search questions score by their
+#     answer keys instead of exact match only, $RL_VS_KEYS;
+#   - rollout.fast_decode graphs (11-04): a text decoding step replays CUDA graphs of each layer's dense work around
+#     eager attention and waits on the GPU once (ThinkMorph modeling/bagel/fast_decode.py): the same tokens, stops
+#     and log-probs as without it, steps 1.9-2.6x faster;
+#   - rollout.batched_sampling, 11-04 fix: every RL row has a vocabulary cut, which kept it on the per-row path, so
+#     until 11-04 the switch drew nothing together; now the rows that sample plainly (every RL row outside a forced
+#     final answer or a greedy span) draw together by inverse CDF in float64
+#     (rollout/engine/adaeval/batched_sampling.py): the distribution torch.multinomial draws from, but not the same
+#     tokens as the per-row draws for a seed; steps a further 1.24-1.45x faster at 16-32 rows. false: per-row draws;
+#   - rollout.context_cache_gib (11-05): a round extends the contexts its trajectory's last round started from instead
+#     of prefilling the whole conversation again (ThinkMorph-side ContextCache in AdaReasoner thinkmorph_bagel.py): the
+#     same contexts bit for bit, so the same draws; a trajectory's context builds take 4.8-6.3x less time on an H200.
+#     Kept contexts cost GPU memory between rounds (0.4-1.3 GiB each at 7k-23k tokens), at most this many GiB; an
+#     out-of-memory error drops them and halves the cap until the cache is next cleared, at the rollout's end at the
+#     latest (the rounds it hit retry as before), and so does a paged KV pool that cannot grow, before it swaps rows out
+#     (11-09). On an H100 next to long decode buffers, lower it (or null: rebuild every round) if rounds fail out of
+#     memory;
+#   - rollout.fast_draw fused (11-08): images denoise without the per-layer waits on the GPU, each layer's RMS norms,
+#     residual adds, q/k head norms + RoPE and silu running as Triton kernels (ThinkMorph modeling/bagel/fast_draw.py,
+#     fused_kernels.py): the eager loop's latents bit for bit, also under this FSDP2 + LoRA wrap across training steps;
+#     a drawing takes 1.27-1.61x less time on an H200 than the eager loop, whose single images stopped waiting in every
+#     layer on 11-09 (ThinkMorph qwen2_navit.py PlannedCache, always on). null: the eager loop; nosync: the waits only; graphs: also CUDA graphs (at most 1.8%
+#     faster than fused, up to 11.8 GiB more GPU memory). Triton needs a C compiler and a writable TRITON_CACHE_DIR
+#     (~/.triton by default);
+#   - rollout.lora_addmm false (11-09): true adds each LoRA update of a text decoding step with one addmm_ (ThinkMorph
+#     modeling/bagel/lora_addmm.py). On one H200 its outputs equalled peft's bit for bit and steps ran 2-6% faster with
+#     fast_decode graphs; a BLAS that rounds the sum once would move tokens and
+#     log-probs by rounding, so it stays off until checked on the GPUs that train.
+# Image generation keeps its 50 steps and CFG. Environment: as 1102, plus RL_VS_KEYS.
+
+num_devices: 4
+devices_per_node: ${num_devices}  # one node (DevicePool defaults to 8 a node)
+batch_size: 32                  # new questions admitted per step (partial_rollout returns target_groups = 16)
+num_rollouts: 150               # total, counting the 11-02 run's 50
+weight_sync_interval: 1         # no-op trainside
+
+adv_normalization_scope: group
+normalize_adv_by_std: true
+advantage_mode: grpo
+
+eval_interval: 0                # evaluation: merge the LoRA and run the AdaEval pass@k runner
+save_interval: 2                # the session script keeps every 10th and the latest
+save_dir: ${oc.env:CKPT_DIR}
+save_mode: auto                 # LoRA-only checkpoints
+
+logging:
+  report_to_wandb: false
+  project_name: unified_rl
+  run_name: null
+  entity: null
+  tags: [thinkmorph, four_task, grpo, lora, adaeval, validation]
+
+bundle:
+  _target_: unirl.models.thinkmorph_bagel.bundle.ThinkMorphBagelBundle.from_config
+  config:
+    _target_: unirl.models.thinkmorph_bagel.config.ThinkMorphBagelConfig
+    base_model_dir: ${oc.env:BAGEL_BASE}
+    checkpoint: ${oc.env:POLICY_CKPT}
+    thinkmorph_root: ${oc.env:THINKMORPH_ROOT}
+    adareasoner_root: ${oc.env:ADAREASONER_ROOT}
+    model_precision: bf16
+    vae_posterior_mean: true
+    use_lora: true
+
+pipeline:
+  _target_: unirl.models.thinkmorph_bagel.pipeline.ThinkMorphPipeline
+
+backend:
+  _target_: unirl.train.backend.fsdp.FSDPBackend
+  block_class_names: ["Qwen2MoTDecoderLayer"]
+  trainable_attr: transformer
+  fsdp_cfg:
+    _target_: unirl.train.configs.FSDPConfig
+    param_dtype: bf16
+    master_dtype: fp32          # fp32 LoRA master + Adam states
+    cpu_offload: false
+    mixed_precision: true
+    fsdp_mode: no_shard         # every GPU keeps the whole model: the rollout decodes without all-gathers
+    reshard_after_forward: false
+    activation_checkpointing: true
+    use_torch_compile: false
+    root_wrap: false            # BAGEL calls embed_tokens / lm_head / forward_inference outside a root forward
+    ignore_frozen_params: true  # the frozen base stays plain tensors: one copy, not FSDP's sharded + unsharded two
+    defer_grad_sync: true       # all-reduce the LoRA gradients once per update, on its last micro-batch
+  optimizer_cfg:
+    _target_: unirl.train.backend.base.OptimizerConfig
+    learning_rate: 1.0e-5       # AdaReasoner's full-parameter 1e-6, x10 for LoRA
+    adam_beta1: 0.9
+    adam_beta2: 0.999
+    adam_epsilon: 1.0e-8
+    weight_decay: 0.0
+  scheduler_cfg:
+    _target_: unirl.train.backend.base.LrSchedulerConfig
+    type: constant
+    warmup_steps: 0
+    total_steps: 1000
+  lora_cfg:
+    _target_: unirl.train.configs.LoraConfig
+    rank: 64
+    alpha: 128
+    dropout: 0.0
+    bias: none
+    task_type: FEATURE_EXTRACTION
+    target_modules:             # und experts (unirl.models.bagel.config.BAGEL_UND_LORA_TARGETS); not *_moe_gen
+      - self_attn.q_proj
+      - self_attn.k_proj
+      - self_attn.v_proj
+      - self_attn.o_proj
+      - mlp.gate_proj
+      - mlp.up_proj
+      - mlp.down_proj
+
+rollout:
+  _target_: unirl.rollout.engine.adaeval.engine.AdaEvalRolloutEngine
+  question_store: ${oc.env:RL_QUESTIONS}
+  batch_size: 32                # trajectories decoded together per GPU (all of a rank's rows)
+  max_batched_images: 8
+  temperature: 1.0
+  controller_addr: ${oc.env:ADAEVAL_CONTROLLER}   # Point (Frozen Lake) runs on Molmo behind it
+  seed: 20261031
+  mask_truncated_loss: true     # DAPO overlong filtering
+  pipeline_rows: true           # 11-03: per-row pipeline, no barrier between rounds
+  image_max_wait_s: 30.0        # an image waits at most this long (or for max_batched_images) before its batch runs
+  tool_threads: 4               # Point calls off the decode loop
+  image_preempt: swap           # 11-04: image batches do not wait for the texts to drain
+  stop_mode: keep               # 11-04: a stopped round is held (KV in host memory), not thrown away
+  batched_sampling: true        # 11-03: one inverse-CDF draw for all plain sampled rows
+  kv_page_size: 256             # 11-04: paged KV (rollout/engine/adaeval/paged_kv.py): KV memory follows the tokens held,
+                                # not 32 slots x the longest row; when full, rows are swapped to host memory and wait
+  lazy_cfg_contexts: false      # 11-05: off until the replay's memory is seen healthy (the OOMs of 11-05 came with it off
+                                # too: PipelineDriver._note_memory, now fixed); 11-04: a round builds its two CFG contexts only if it asks for an image (same KV; about
+                                # 1 round in 8 does), not a deep copy and a second prefill every round
+  fast_decode: graphs           # 11-04: null | lean | graphs (ThinkMorph fast_decode.py); draws as without it
+  context_cache_gib: 8          # 11-05: GiB of kept contexts between rounds (largest kept); null: rebuild every round
+  fast_draw: fused              # 11-08: null | nosync | fused | graphs (ThinkMorph fast_draw.py); the same images
+  lora_addmm: false             # 11-09: true: text decoding adds LoRA updates in one addmm_ (ThinkMorph lora_addmm.py)
+  partial_rollout:
+    stop_wait_images: false     # 11-05: off again (see lazy_cfg_contexts); 11-04: at the target, no new image batches; workers decode until all have seen it
+    target_groups: 16           # groups returned per step (4 per GPU)
+    samples_per_prompt: 8
+    filter_constant: true       # DAPO dynamic sampling: groups whose 8 rewards are equal do not count
+    max_age: 3                  # steps a group may stay unfinished before it is dropped
+    max_age_from: start         # counted from its first claimed row (a waiting question is not stale)
+    open_cap: 28                # groups started and unfinished at once, over the four workers
+    poll_s: 0.5
+    visual_search_answer_keys: ${oc.env:RL_VS_KEYS,""}
+  max_replay_tokens: 40960      # a question ends (truncated) before a round that could pass 40k context tokens, so
+                                # one trajectory's training forward fits on an H100 next to the model and Point
+  tasks:                        # each as its evaluation runs it (protocol, tools, 12 rounds, 2048 tokens a round)
+    depth:
+      adaeval_task: hardblink_depth   # generation config and final-answer extraction of this AdaEval task
+      protocol: aurora_depth_1013
+      tools: [EstimateDepth]
+      crop_coordinate_mode: relative_0_1
+      max_rounds: 12
+      max_new_tokens: 2048
+      runaway_stop: [32, 12, 0.01]
+    frozen_lake:
+      adaeval_task: vsp
+      protocol: frozen_lake_1001
+      tools: [Point, Draw2DPath]
+      crop_coordinate_mode: relative_0_1
+      max_rounds: 12
+      max_new_tokens: 2048
+      runaway_stop: [32, 12, 0.01]
+    visual_search:
+      adaeval_task: vstar
+      protocol: four_mode_0917
+      tools: [Crop]
+      crop_coordinate_mode: relative_0_1
+      max_rounds: 12
+      max_new_tokens: 2048
+      runaway_stop: [32, 12, 0.01]
+    jigsaw:
+      adaeval_task: vispuzzle
+      protocol: jigsaw_1006
+      tools: [DetectBlackArea, InsertImage, RearrangeTiles]
+      crop_coordinate_mode: relative_0_1
+      max_rounds: 12
+      max_new_tokens: 2048
+      runaway_stop: [32, 12, 0.01]
+
+reward:
+  _target_: unirl.reward.service.RewardService
+  backend:
+    _target_: unirl.reward.local.adaeval.AdaEvalRewardScorer
+    base_device: cpu
+    config:
+      _target_: unirl.reward.local.adaeval.AdaEvalRewardSpec
+      thinkmorph_root: ${oc.env:THINKMORPH_ROOT}
+      adareasoner_root: ${oc.env:ADAREASONER_ROOT}
+      visual_search_answer_keys: ${oc.env:RL_VS_KEYS,""}
+
+algorithm:
+  _target_: unirl.algorithms.grpo.GRPO
+  stage_attr: ar
+  clip_range: 0.2
+  clip_range_high: 0.28
+  clip_schedule: constant
+  loss_agg_mode: token-mean
+  horizon: 16384
+  old_logp_source: replay       # recompute pi_old with the training forward: ratio exactly 1 on step one
+  tis_cap: 2.0                  # truncated importance sampling min(pi_old / mu, 2): partial rollouts' older tokens
+  conditions_cls:
+    _target_: hydra.utils.get_class
+    path: unirl.models.thinkmorph_bagel.conditions.ThinkMorphTrajectoryConditions
+  sampling_temperature: 1.0
+
+stack:
+  _target_: unirl.train.stack.TrainStack
+  micro_batch_size: 1           # one trajectory per forward + backward
+  max_grad_norm: 1.0
+  num_updates_per_batch: 2      # the rollout's two halves, one optimizer step each
+
+data_source:
+  _target_: unirl.data.data_source.MultimodalRLDataSource
+  args:
+    run:
+      data_path: ${oc.env:RL_PROMPTS}
+      eval_data_path: null
+      seed: 20261102
+      shuffle: true
+    algorithm:
+      prompts_per_rollout: ${batch_size}
+
+sampling:
+  _target_: unirl.types.sampling.ARSamplingParams
+  samples_per_prompt: 8
+  temperature: 1.0
+  top_p: 1.0
+  top_k: 0
+  max_new_tokens: 2048          # per round; the trajectory is bounded by max_rounds and the 16k replay pack

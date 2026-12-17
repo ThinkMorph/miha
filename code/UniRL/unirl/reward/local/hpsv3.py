@@ -1,0 +1,72 @@
+"""HPSv3 reward scorer."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import List
+
+import torch
+from PIL import Image
+
+from unirl.reward.base import PromptRewardComponentSpec
+from unirl.reward.local.device import resolve_device
+from unirl.types.reward import RewardRequest
+
+from .base import LocalRewardBackend
+
+
+class HPSv3RewardScorer(LocalRewardBackend):
+    """HPSv3 image-text alignment reward (Qwen2-VL-7B based)."""
+
+    canonical_model_name = "hpsv3"
+
+    def __init__(self, *, config: "HPSv3Spec", base_device: str) -> None:
+        super().__init__(
+            device=resolve_device(config.device, base_device),
+            batch_size=config.batch_size,
+            prompt_source=config.prompt_source,
+        )
+
+    def _load_model(self) -> None:
+        try:
+            from hpsv3 import HPSv3RewardInferencer
+        except ImportError:
+            raise ImportError("hpsv3 is required for HPSv3 reward. Install from https://github.com/MizzenAI/HPSv3")
+
+        self._hpsv3_inferencer = HPSv3RewardInferencer(
+            device=self.device,
+        )
+        self.model = self._hpsv3_inferencer.model
+
+    def _compute_model_rewards(self, request: RewardRequest) -> List[float]:
+        images = request.images
+        prompts = self.prompts(request)
+        all_rewards: List[float] = []
+
+        for i in range(0, len(images), self.batch_size):
+            batch_images = images[i : i + self.batch_size]
+            batch_prompts = prompts[i : i + self.batch_size]
+
+            pil_images = []
+            for img in batch_images:
+                if isinstance(img, Image.Image):
+                    pil_images.append(img)
+                else:
+                    pil_images.append(Image.fromarray(img).convert("RGB"))
+
+            with torch.no_grad():
+                scores = self._hpsv3_inferencer.reward(prompts=batch_prompts, image_paths=pil_images)
+                if scores.ndim == 2:
+                    scores = scores[:, 0]
+                scores = scores / 15.0
+                all_rewards.extend(scores.cpu().tolist())
+
+        return all_rewards
+
+
+@dataclass
+class HPSv3Spec(PromptRewardComponentSpec):
+    """Typed config for the HPSv3 reward component."""
+
+    batch_size: int = 8
+    device: str = "auto"

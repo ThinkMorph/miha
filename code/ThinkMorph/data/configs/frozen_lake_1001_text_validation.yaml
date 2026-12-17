@@ -1,0 +1,20 @@
+# 10-01-layout text-only route, validation split (sharded by row).
+unified_segments:
+  dataset_names:
+  - frozen_lake_1001_text_only_validation
+  image_mode: vae_vit
+  enable_cfg: false
+  image_transform_args:
+    image_stride: 16
+    max_image_size: 384
+    min_image_size: 192
+  vit_image_transform_args:
+    image_stride: 14
+    max_image_size: 224
+    min_image_size: 224
+  is_mandatory: true
+  cycle_shuffle: true
+  row_level_pool: true
+  num_used_data:
+  - 1
+  weight: 1

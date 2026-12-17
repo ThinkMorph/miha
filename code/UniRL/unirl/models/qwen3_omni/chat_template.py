@@ -1,0 +1,257 @@
+"""Build role-aware multimodal token and TMRoPE conditions for Qwen3-Omni."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional, Union
+
+import torch
+
+from unirl.types.conditions import TextTokenCondition
+from unirl.types.media import MediaRefs
+from unirl.types.primitives import Texts
+from unirl.types.sample import Turn
+
+from .bundle import Qwen3OmniBundle
+from .conditions import Qwen3OmniARConditions
+from .media import build_omni_messages, omni_processor_media_kwargs, prepare_omni_media
+
+Qwen3OmniChatInput = Union[List[Turn], Texts]
+
+
+class Qwen3OmniChatTemplateStage:
+    def __init__(
+        self,
+        bundle: Qwen3OmniBundle,
+        *,
+        system_instruction: Optional[str] = None,
+        max_prompt_length: int = 4096,
+        pad_to_max_length: bool = False,
+        image_max_pixels: Optional[int] = None,
+        video_fps: float = 1.0,
+        video_max_frames: Optional[int] = None,
+        video_max_pixels: Optional[int] = None,
+        use_audio_in_video: bool = False,
+        chat_template_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self.bundle = bundle
+        self.system_instruction = system_instruction
+        self.max_prompt_length = int(max_prompt_length)
+        self.pad_to_max_length = bool(pad_to_max_length)
+        self.image_max_pixels = int(image_max_pixels) if image_max_pixels else None
+        self.video_fps = float(video_fps)
+        self.video_max_frames = int(video_max_frames) if video_max_frames is not None else None
+        self.video_max_pixels = int(video_max_pixels) if video_max_pixels else None
+        self.use_audio_in_video = bool(use_audio_in_video)
+        self.chat_template_kwargs = dict(chat_template_kwargs or {})
+
+    def embed_sft_prompt(
+        self,
+        *,
+        texts: Texts,
+        media_refs: Optional[MediaRefs] = None,
+    ) -> Qwen3OmniARConditions:
+        """Encode single-turn SFT prompts through the model-specific media path."""
+        if media_refs is None or not any(media_refs.rows):
+            return self.embed(texts)
+        if len(texts) != len(media_refs):
+            raise ValueError(
+                "Qwen3OmniChatTemplateStage.embed_sft_prompt: "
+                f"media row count {len(media_refs)} != text batch {len(texts)}."
+            )
+        return self.embed(
+            [
+                Turn(role="user", content=media_refs),
+                Turn(role="user", content=texts),
+            ]
+        )
+
+    def embed(
+        self,
+        value: Qwen3OmniChatInput,
+        videos: Optional[List[Optional[Any]]] = None,
+    ) -> Qwen3OmniARConditions:
+        """Render Sample-native turns or supervised text/video rows."""
+        if isinstance(value, Texts):
+            batch_size = len(value)
+            if batch_size == 0:
+                raise ValueError("Qwen3OmniChatTemplateStage.embed: expected at least one text row.")
+            video_rows = [None] * batch_size if videos is None else list(videos)
+            if len(video_rows) != batch_size:
+                raise ValueError(
+                    f"Qwen3OmniChatTemplateStage.embed: videos length {len(video_rows)} != text batch {batch_size}."
+                )
+            conversations = []
+            for text, video in zip(value.texts, video_rows):
+                messages: List[Dict[str, Any]] = []
+                if self.system_instruction is not None:
+                    messages.append({"role": "system", "content": self.system_instruction})
+                content: List[Dict[str, Any]] = []
+                if video is not None:
+                    content.append({"type": "video", "video": video})
+                content.append({"type": "text", "text": text})
+                messages.append({"role": "user", "content": content})
+                conversations.append(messages)
+        else:
+            if videos is not None:
+                raise ValueError(
+                    "Qwen3OmniChatTemplateStage.embed: videos must be carried by Turn content; "
+                    "the separate videos argument is only valid with Texts input."
+                )
+            if not value:
+                raise ValueError("Qwen3OmniChatTemplateStage.embed: expected at least one conversation turn.")
+            conversations = build_omni_messages(value, self.system_instruction)
+
+        return self.embed_messages(conversations)
+
+    def embed_messages(
+        self,
+        conversations: List[List[Dict[str, Any]]],
+    ) -> Qwen3OmniARConditions:
+        """Processor-encode one role-aware conversation per frontier row."""
+        if not conversations:
+            raise ValueError("Qwen3OmniChatTemplateStage.embed_messages: empty conversation batch.")
+
+        processor = self.bundle.processor
+        device = self.bundle.device
+        dtype = self.bundle.dtype
+        batch_size = len(conversations)
+        sample_rate = int(
+            getattr(
+                getattr(processor, "feature_extractor", None),
+                "sampling_rate",
+                16000,
+            )
+        )
+
+        per_sample_inputs: List[Dict[str, Any]] = []
+        audio_in_video_by_row: List[bool] = []
+        for messages in conversations:
+            media = prepare_omni_media(
+                messages,
+                sample_rate=sample_rate,
+                video_fps=self.video_fps,
+                video_max_frames=self.video_max_frames,
+                use_audio_in_video=self.use_audio_in_video,
+            )
+            mm_kwargs = omni_processor_media_kwargs(
+                processor,
+                has_image=media.image is not None,
+                has_video=media.video_frames is not None,
+                image_max_pixels=self.image_max_pixels,
+                video_fps=media.effective_fps,
+                video_max_pixels=self.video_max_pixels,
+            )
+            prepared = media.messages
+            image = media.image
+            video_frames = media.video_frames
+            audio_wave = media.audio_waveform
+            audio_in_video = media.audio_in_video
+            has_media = image is not None or video_frames is not None or audio_wave is not None
+            template_kwargs = dict(self.chat_template_kwargs)
+            if has_media:
+                template_kwargs.update(add_generation_prompt=True, tokenize=False)
+                prompt_text = processor.apply_chat_template(prepared, **template_kwargs)
+                processor_kwargs: Dict[str, Any] = {
+                    "text": [prompt_text],
+                    "truncation": True,
+                    "return_tensors": "pt",
+                }
+                if image is not None:
+                    processor_kwargs["images"] = [image]
+                if video_frames is not None:
+                    processor_kwargs.update(mm_kwargs)
+                    processor_kwargs["videos"] = [video_frames]
+                if audio_wave is not None:
+                    processor_kwargs["audio"] = [audio_wave]
+                if audio_in_video:
+                    processor_kwargs["use_audio_in_video"] = True
+                inputs = processor(**processor_kwargs)
+            else:
+                template_kwargs.update(mm_kwargs)
+                # These define the replay-condition wire shape and cannot be overridden by recipe-level chat kwargs.
+                template_kwargs.update(
+                    add_generation_prompt=True,
+                    tokenize=True,
+                    return_dict=True,
+                    return_tensors="pt",
+                )
+                inputs = processor.apply_chat_template(prepared, **template_kwargs)
+            prompt_len = int(inputs["input_ids"].shape[-1])
+            if prompt_len > self.max_prompt_length:
+                if has_media:
+                    raise ValueError(
+                        "Qwen3OmniChatTemplateStage: multimodal prompt produced "
+                        f"{prompt_len} tokens, exceeding max_prompt_length={self.max_prompt_length}. "
+                        "Reduce image_max_pixels, video_max_frames, video_max_pixels, or video_fps, "
+                        "or raise max_prompt_length."
+                    )
+                inputs = dict(inputs)
+                inputs["input_ids"] = inputs["input_ids"][..., -self.max_prompt_length :]
+                inputs["attention_mask"] = inputs["attention_mask"][..., -self.max_prompt_length :]
+            per_sample_inputs.append(inputs)
+            audio_in_video_by_row.append(audio_in_video)
+
+        if self.pad_to_max_length:
+            max_len = self.max_prompt_length
+        else:
+            max_len = min(
+                max(inp["input_ids"].shape[-1] for inp in per_sample_inputs),
+                self.max_prompt_length,
+            )
+        pad_id = self.bundle.tokenizer.pad_token_id
+        if pad_id is None:
+            raise RuntimeError(
+                "Qwen3OmniChatTemplateStage.embed: tokenizer has no pad_token_id; "
+                "Qwen3OmniBundle.from_config sets pad_token=eos_token when absent."
+            )
+
+        input_ids = torch.full((batch_size, max_len), pad_id, dtype=torch.long, device=device)
+        attention_mask = torch.zeros((batch_size, max_len), dtype=torch.long, device=device)
+        for i, inp in enumerate(per_sample_inputs):
+            ids = inp["input_ids"].squeeze(0)
+            L = min(int(ids.shape[0]), max_len)
+            input_ids[i, :L] = ids[:L].to(device)
+            mask = inp["attention_mask"].squeeze(0)
+            attention_mask[i, :L] = mask[:L].to(device)
+
+        pixel_values: List[Optional[torch.Tensor]] = []
+        image_grid_thw: List[Optional[torch.Tensor]] = []
+        pixel_values_videos: List[Optional[torch.Tensor]] = []
+        video_grid_thw: List[Optional[torch.Tensor]] = []
+        video_second_per_grid: List[Optional[torch.Tensor]] = []
+        input_features: List[Optional[torch.Tensor]] = []
+        feature_attention_mask: List[Optional[torch.Tensor]] = []
+        for inp in per_sample_inputs:
+            pv = inp["pixel_values"] if "pixel_values" in inp else None
+            igt = inp["image_grid_thw"] if "image_grid_thw" in inp else None
+            pvv = inp["pixel_values_videos"] if "pixel_values_videos" in inp else None
+            vgt = inp["video_grid_thw"] if "video_grid_thw" in inp else None
+            vspg = inp["video_second_per_grid"] if "video_second_per_grid" in inp else None
+            pixel_values.append(pv.to(device=device, dtype=dtype) if pv is not None else None)
+            image_grid_thw.append(igt.to(device=device) if igt is not None else None)
+            pixel_values_videos.append(pvv.to(device=device, dtype=dtype) if pvv is not None else None)
+            video_grid_thw.append(vgt.to(device=device) if vgt is not None else None)
+            if vspg is not None:
+                vspg_t = vspg if isinstance(vspg, torch.Tensor) else torch.as_tensor(vspg)
+                video_second_per_grid.append(vspg_t.to(device=device))
+            else:
+                video_second_per_grid.append(None)
+            ivf = inp["input_features"] if "input_features" in inp else None
+            fam = inp["feature_attention_mask"] if "feature_attention_mask" in inp else None
+            input_features.append(ivf.to(device=device, dtype=dtype) if ivf is not None else None)
+            feature_attention_mask.append(fam.to(device=device) if fam is not None else None)
+
+        return Qwen3OmniARConditions(
+            prompt=TextTokenCondition(input_ids=input_ids, attention_mask=attention_mask),
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            pixel_values_videos=pixel_values_videos,
+            video_grid_thw=video_grid_thw,
+            video_second_per_grid=video_second_per_grid,
+            input_features=input_features,
+            feature_attention_mask=feature_attention_mask,
+            use_audio_in_video=audio_in_video_by_row,
+        )
+
+
+__all__ = ["Qwen3OmniChatInput", "Qwen3OmniChatTemplateStage"]

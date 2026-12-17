@@ -1,0 +1,207 @@
+"""``sglang`` engine config — wired by ``_target_`` (like every engine config)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
+
+from unirl.config.require import require
+from unirl.rollout.engine.base import BaseEngineConfig
+from unirl.rollout.engine.ports import ReservedPorts
+
+_REQUIRED_SERVER_ARGS_METADATA_KEY = "_unirl_required_server_args"
+_LOAD_BEARING_SERVER_ARGS = frozenset(
+    {
+        "context_length",
+        "ep_size",
+        "enable_memory_saver",
+        "enable_weights_cpu_backup",
+        "skip_server_warmup",
+    }
+)
+
+
+@dataclass(frozen=True)
+class SGLangPorts(ReservedPorts):
+    """The ports one SRT server spawn consumes."""
+
+    server_port: int
+    nccl_port: int
+
+
+@dataclass
+class SGLangEngineConfig(BaseEngineConfig):
+    """Configuration for the ``sglang`` rollout engine."""
+
+    def make_engine(self, **deps: Any):
+        from unirl.rollout.engine.sglang.engine import SGLangRolloutEngine
+
+        return SGLangRolloutEngine(config=self, **deps)
+
+    pretrained_model_ckpt_path: str = ""
+
+    model_family: Optional[str] = None
+
+    tp_size: Optional[int] = None
+    pp_size: Optional[int] = None
+    ep_size: Optional[int] = None
+    dp_size: Optional[int] = None
+
+    host: Optional[str] = None
+
+    backend: str = "http"
+
+    concurrency: int = 8
+
+    context_length: Optional[int] = None  # server context window; also caps each request's max_new_tokens
+
+    enable_memory_saver: Optional[bool] = None
+    enable_weights_cpu_backup: Optional[bool] = None
+    skip_server_warmup: Optional[bool] = None
+
+    samples_pre_expanded: bool = False
+
+    image_token: Optional[str] = None
+
+    response_forbidden_tokens: Optional[List[str]] = None
+
+    system_instruction: Optional[str] = None
+    chat_template_kwargs: Optional[Dict[str, Any]] = field(default_factory=dict)
+
+    engine_kwargs: Optional[Dict[str, Any]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.engine_kwargs is None:
+            self.engine_kwargs = {}
+        if self.chat_template_kwargs is None:
+            self.chat_template_kwargs = {}
+        require(
+            bool(self.pretrained_model_ckpt_path),
+            "SGLangEngineConfig.pretrained_model_ckpt_path must be set",
+        )
+        require(
+            self.tp_size is None or self.tp_size >= 1,
+            f"SGLangEngineConfig.tp_size must be >= 1 when set; got {self.tp_size!r}",
+        )
+        require(
+            self.pp_size is None or self.pp_size >= 1,
+            f"SGLangEngineConfig.pp_size must be >= 1 when set; got {self.pp_size!r}",
+        )
+        require(
+            self.pp_size is None or self.pp_size == 1,
+            "SGLangEngineConfig.pp_size>1 is not supported yet: UniRL Handle "
+            "would spawn one engine per pp_rank while SGLang Engine also spawns "
+            "its own PP scheduler subprocesses, double-booking the GPUs. Set "
+            "pp_size=1 (or leave it unset) for now; per-stage rank_offset "
+            "routing and single-engine PP fan-out are future work "
+            f"(got pp_size={self.pp_size!r}).",
+        )
+        require(
+            self.ep_size is None or self.ep_size >= 1,
+            f"SGLangEngineConfig.ep_size must be >= 1 when set; got {self.ep_size!r}",
+        )
+        effective_tp = self.tp_size if self.tp_size is not None else 1
+        require(
+            self.ep_size is None or (self.ep_size <= effective_tp and effective_tp % self.ep_size == 0),
+            "SGLangEngineConfig.ep_size must divide tp_size: SGLang derives "
+            "moe_tp_size = tp_size // ep_size, so ep_size must be a divisor of "
+            f"tp_size (got ep_size={self.ep_size!r}, tp_size={self.tp_size!r}).",
+        )
+        require(
+            self.dp_size is None or self.dp_size >= 1,
+            f"SGLangEngineConfig.dp_size must be >= 1 when set; got {self.dp_size!r}",
+        )
+        require(
+            self.dp_size is None or self.dp_size == 1,
+            "SGLangEngineConfig.dp_size>1 is not supported yet: UniRL Handle "
+            "derives data parallelism from world_size // (tp*pp) and does not "
+            "account for SGLang server-level DP replicas, which would "
+            "double-book GPUs. Set dp_size=1 (or leave it unset) "
+            f"(got dp_size={self.dp_size!r}).",
+        )
+        require(
+            self.concurrency >= 1,
+            f"SGLangEngineConfig.concurrency must be >= 1; got {self.concurrency!r}",
+        )
+        require(
+            self.context_length is None or self.context_length >= 1,
+            f"SGLangEngineConfig.context_length must be >= 1 when set; got {self.context_length!r}",
+        )
+        require(
+            "context_length" not in self.engine_kwargs,
+            "SGLangEngineConfig.engine_kwargs must not set context_length; set the context_length field, "
+            "which the client also clamps each request's max_new_tokens against",
+        )
+
+        self.backend = str(self.backend).strip().lower()
+        require(
+            self.backend in ("http", "native"),
+            f"SGLangEngineConfig.backend must be 'http' or 'native'; got {self.backend!r}",
+        )
+
+        if self.model_family is None:
+            self.model_family = "vlm" if self.image_token is not None else "text"
+        self.model_family = str(self.model_family).strip().lower()
+        from unirl.rollout.engine.sglang.adapters import registered_adapters
+
+        valid_families = registered_adapters()
+        require(
+            self.model_family in valid_families,
+            f"SGLangEngineConfig.model_family must be one of {set(valid_families)}; got {self.model_family!r}",
+        )
+
+    def server_intent(
+        self,
+        *,
+        ports: SGLangPorts,
+        extra: Optional[Dict[str, Any]] = None,
+        runtime_overrides: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Spell this config (+ the reserved ports) as ServerArgs intent."""
+        intent: Dict[str, Any] = {}
+
+        intent.update(self.engine_kwargs)
+
+        intent["model_path"] = self.pretrained_model_ckpt_path
+        if self.tp_size is not None:
+            intent["tp_size"] = self.tp_size
+        if self.pp_size is not None:
+            intent["pp_size"] = self.pp_size
+        if self.ep_size is not None:
+            intent["ep_size"] = self.ep_size
+        if self.dp_size is not None:
+            intent["dp_size"] = self.dp_size
+        if self.context_length is not None:
+            intent["context_length"] = self.context_length
+        if self.enable_memory_saver is not None:
+            intent["enable_memory_saver"] = self.enable_memory_saver
+        if self.enable_weights_cpu_backup is not None:
+            intent["enable_weights_cpu_backup"] = self.enable_weights_cpu_backup
+        if self.skip_server_warmup is not None:
+            intent["skip_server_warmup"] = self.skip_server_warmup
+        if self.host is not None:
+            intent["host"] = self.host
+
+        if extra:
+            intent.update(extra)
+
+        if runtime_overrides:
+            intent.update(runtime_overrides)
+
+        required_server_args = sorted(set(intent) & _LOAD_BEARING_SERVER_ARGS)
+        if required_server_args:
+            intent[_REQUIRED_SERVER_ARGS_METADATA_KEY] = required_server_args
+
+        intent["port"] = ports.server_port
+        intent["nccl_port"] = ports.nccl_port
+
+        intent.setdefault("host", "0.0.0.0")
+        intent.setdefault("tp_size", 1)
+        intent.setdefault("pp_size", 1)
+        intent.setdefault("ep_size", 1)
+        intent.setdefault("mem_fraction_static", 0.88)
+
+        return intent
+
+
+__all__ = ["SGLangEngineConfig", "SGLangPorts"]

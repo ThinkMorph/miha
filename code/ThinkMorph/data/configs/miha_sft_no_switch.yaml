@@ -1,0 +1,80 @@
+answer_only:
+  dataset_type: unified_segments
+  dataset_names:
+  - miha_answer_only_train
+  image_mode: vae_vit
+  enable_cfg: true
+  image_transform_args:
+    image_stride: 16
+    max_image_size: 384
+    min_image_size: 192
+  vit_image_transform_args:
+    image_stride: 14
+    max_image_size: 224
+    min_image_size: 224
+  is_mandatory: false
+  cycle_shuffle: true
+  row_level_pool: true
+  num_used_data:
+  - 1
+  weight: 1
+text_only:
+  dataset_type: unified_segments
+  dataset_names:
+  - miha_text_only_train
+  image_mode: vae_vit
+  enable_cfg: true
+  image_transform_args:
+    image_stride: 16
+    max_image_size: 384
+    min_image_size: 192
+  vit_image_transform_args:
+    image_stride: 14
+    max_image_size: 224
+    min_image_size: 224
+  is_mandatory: false
+  cycle_shuffle: true
+  row_level_pool: true
+  num_used_data:
+  - 1
+  weight: 1
+tool_only:
+  dataset_type: unified_segments
+  dataset_names:
+  - miha_tool_only_train
+  image_mode: vae_vit
+  enable_cfg: true
+  image_transform_args:
+    image_stride: 16
+    max_image_size: 384
+    min_image_size: 192
+  vit_image_transform_args:
+    image_stride: 14
+    max_image_size: 224
+    min_image_size: 224
+  is_mandatory: false
+  cycle_shuffle: true
+  row_level_pool: true
+  num_used_data:
+  - 1
+  weight: 1
+generation_only:
+  dataset_type: unified_segments
+  dataset_names:
+  - miha_generation_only_train
+  image_mode: vae_vit
+  enable_cfg: true
+  image_transform_args:
+    image_stride: 16
+    max_image_size: 384
+    min_image_size: 192
+  vit_image_transform_args:
+    image_stride: 14
+    max_image_size: 224
+    min_image_size: 224
+  is_mandatory: false
+  cycle_shuffle: true
+  row_level_pool: true
+  num_used_data:
+  - 1
+  weight: 1

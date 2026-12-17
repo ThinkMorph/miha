@@ -1,0 +1,22 @@
+# 0917 five-route comparison, generation-only view. Image/transform settings
+# are copied verbatim from the other 0917 views (tool_gen_visual_search_sft.yaml).
+# num_used_data counts Parquet shards in the split directory, not rows: 81 train
+# and 9 validation shards, which expand to 2,568 / 268 row groups, so a 4-rank
+# split drops none.
+unified_segments:
+  dataset_names:
+  - visual_search_0917_generation_train
+  image_mode: vae_vit
+  enable_cfg: true
+  image_transform_args:
+    image_stride: 16
+    max_image_size: 384
+    min_image_size: 192
+  vit_image_transform_args:
+    image_stride: 14
+    max_image_size: 224
+    min_image_size: 224
+  is_mandatory: true
+  num_used_data:
+  - 90
+  weight: 1

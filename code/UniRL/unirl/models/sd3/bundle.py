@@ -1,0 +1,143 @@
+"""SD3Bundle — concrete weights+params holder for SD3."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Optional
+
+import torch
+import torch.nn as nn
+
+from unirl.models.types.bundle import Bundle
+from unirl.models.types.meta_init import build_meta_init_transformer, resolve_meta_init_weights
+from unirl.utils.dtypes import parse_torch_dtype
+
+from .config import SD3PipelineConfig
+
+logger = logging.getLogger(__name__)
+
+
+class SD3Bundle(Bundle):
+    """SD3-family bundle: transformer + VAE + 3 text encoders + scheduler."""
+
+    def __init__(
+        self,
+        *,
+        transformer: nn.Module,
+        vae: Optional[nn.Module],
+        text_encoder: Optional[nn.Module],
+        text_encoder_2: Optional[nn.Module],
+        text_encoder_3: Optional[nn.Module],
+        tokenizer: Optional[Any],
+        tokenizer_2: Optional[Any],
+        tokenizer_3: Optional[Any],
+        scheduler: Any,
+        dtype: torch.dtype,
+        device: torch.device,
+        pretrained_path: str,
+    ) -> None:
+        super().__init__()
+        self.transformer = transformer
+        self.vae = vae
+        self.text_encoder = text_encoder
+        self.text_encoder_2 = text_encoder_2
+        self.text_encoder_3 = text_encoder_3
+        self.tokenizer = tokenizer
+        self.tokenizer_2 = tokenizer_2
+        self.tokenizer_3 = tokenizer_3
+        self.scheduler = scheduler
+        self.dtype = dtype
+        self.device = device
+        self.pretrained_path = pretrained_path
+
+    @classmethod
+    def from_config(cls, config: SD3PipelineConfig) -> "SD3Bundle":
+        """Load all SD3 components from a HuggingFace checkpoint."""
+        from diffusers import AutoencoderKL, SD3Transformer2DModel
+        from diffusers.schedulers import FlowMatchEulerDiscreteScheduler
+        from transformers import (
+            CLIPTextModelWithProjection,
+            CLIPTokenizer,
+            T5EncoderModel,
+            T5TokenizerFast,
+        )
+
+        path = config.pretrained_model_ckpt_path
+        device = config.device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if isinstance(device, str):
+            device = torch.device(device)
+
+        dtype = parse_torch_dtype(config.model_precision, field_name="model_precision")
+        vae_raw = config.vae_dtype if config.vae_dtype is not None else config.model_precision
+        vae_dtype = parse_torch_dtype(vae_raw, field_name="vae_dtype")
+        te_raw = config.text_encoder_dtype if config.text_encoder_dtype is not None else config.model_precision
+        te_dtype = parse_torch_dtype(te_raw, field_name="text_encoder_dtype")
+
+        meta_init_state = None
+        if config.meta_init_transformer:
+            transformer_weights_path = resolve_meta_init_weights(path, component="transformer")
+            transformer_config = SD3Transformer2DModel.load_config(path, subfolder="transformer")
+            transformer, meta_init_state = build_meta_init_transformer(
+                lambda: SD3Transformer2DModel.from_config(transformer_config), dtype=dtype
+            )
+        else:
+            transformer = SD3Transformer2DModel.from_pretrained(path, subfolder="transformer", torch_dtype=dtype).to(
+                device
+            )
+
+        vae = None
+        if config.load_vae:
+            vae = AutoencoderKL.from_pretrained(path, subfolder="vae", torch_dtype=vae_dtype).to(device).eval()
+            vae.requires_grad_(False)
+
+        text_encoder = None
+        text_encoder_2 = None
+        text_encoder_3 = None
+        tokenizer = None
+        tokenizer_2 = None
+        tokenizer_3 = None
+        if config.load_text_encoder:
+            text_encoder = (
+                CLIPTextModelWithProjection.from_pretrained(path, subfolder="text_encoder", torch_dtype=te_dtype)
+                .to(device)
+                .eval()
+            )
+            text_encoder.requires_grad_(False)
+            text_encoder_2 = (
+                CLIPTextModelWithProjection.from_pretrained(path, subfolder="text_encoder_2", torch_dtype=te_dtype)
+                .to(device)
+                .eval()
+            )
+            text_encoder_2.requires_grad_(False)
+            text_encoder_3 = (
+                T5EncoderModel.from_pretrained(path, subfolder="text_encoder_3", torch_dtype=te_dtype).to(device).eval()
+            )
+            text_encoder_3.requires_grad_(False)
+
+            tokenizer = CLIPTokenizer.from_pretrained(path, subfolder="tokenizer")
+            tokenizer_2 = CLIPTokenizer.from_pretrained(path, subfolder="tokenizer_2")
+            tokenizer_3 = T5TokenizerFast.from_pretrained(path, subfolder="tokenizer_3")
+
+        scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(path, subfolder="scheduler")
+
+        bundle = cls(
+            transformer=transformer,
+            vae=vae,
+            text_encoder=text_encoder,
+            text_encoder_2=text_encoder_2,
+            text_encoder_3=text_encoder_3,
+            tokenizer=tokenizer,
+            tokenizer_2=tokenizer_2,
+            tokenizer_3=tokenizer_3,
+            scheduler=scheduler,
+            dtype=dtype,
+            device=device,
+            pretrained_path=path,
+        )
+        if config.meta_init_transformer:
+            bundle._transformer_weights_path = transformer_weights_path
+            bundle._meta_init_state = meta_init_state
+        return bundle
+
+
+__all__ = ["SD3Bundle"]

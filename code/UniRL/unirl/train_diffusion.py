@@ -1,0 +1,61 @@
+#!/usr/bin/env python
+"""UniRL diffusion training entry point (Hydra-native)."""
+
+from __future__ import annotations
+
+import hydra
+from omegaconf import DictConfig
+
+from unirl.trainer.diffusion import DiffusionTrainer
+from unirl.trainer.residency import DEFAULT_RESIDENCY_POLICY
+
+
+@hydra.main(version_base=None, config_path="../examples", config_name="diffusion/sd3/sd3_trainside")
+def main(cfg: DictConfig) -> None:
+    trainer = DiffusionTrainer(
+        cfg=cfg,
+        batch_size=cfg.batch_size,
+        bundle_cfg=cfg.bundle,
+        pipeline_cfg=cfg.pipeline,
+        backend_cfg=cfg.backend,
+        rollout_cfg=cfg.rollout,
+        # Optional for requires_advantages=False algorithms (e.g. DiffusionOPD):
+        # no ``reward:`` block ⇒ no reward model is built and scoring is skipped.
+        reward_cfg=cfg.get("reward"),
+        algorithm_cfg=cfg.algorithm,
+        stack_cfg=cfg.stack,
+        reward_stack_cfg=cfg.get("reward_stack"),
+        data_source_cfg=cfg.data_source,
+        sampling_cfg=cfg.sampling,
+        sync_cfg=cfg.get("sync"),
+        logging_cfg=cfg.get("logging"),
+        layout=cfg.get("layout", "colocate"),
+        train_fraction=cfg.get("train_fraction", 0.5),
+        reward_fraction=cfg.get("reward_fraction", 0.0),
+        train_resident=cfg.get("train_resident", DEFAULT_RESIDENCY_POLICY.train_resident),
+        rollout_resident=cfg.get("rollout_resident", DEFAULT_RESIDENCY_POLICY.rollout_resident),
+        reward_resident=cfg.get("reward_resident", DEFAULT_RESIDENCY_POLICY.reward_resident),
+        adv_use_global_std=cfg.get("adv_use_global_std", False),
+        accumulate_rollouts=cfg.get("accumulate_rollouts", 1),
+        eval_interval=cfg.get("eval_interval", 0),
+        eval_num_prompts=cfg.get("eval_num_prompts", 64),
+        eval_samples_per_prompt=cfg.get("eval_samples_per_prompt", 4),
+        eval_chunk_prompts=cfg.get("eval_chunk_prompts", 16),
+        eval_eta=cfg.get("eval_eta", 0.0),
+        # Any DiffusionSamplingParams field; everything it omits inherits `sampling`.
+        eval_sampling_cfg=cfg.get("eval_sampling"),
+        eval_rewards_cfg=cfg.get("eval_rewards"),
+        control=cfg.get("control"),
+    )
+    trainer.train(
+        num_rollouts=cfg.get("num_rollouts", 100),
+        weight_sync_interval=cfg.get("weight_sync_interval", 1),
+        save_interval=cfg.get("save_interval", 0),
+        save_dir=cfg.get("save_dir"),
+        load_dir=cfg.get("load_dir"),
+        save_mode=cfg.get("save_mode", "auto"),
+    )
+
+
+if __name__ == "__main__":
+    main()

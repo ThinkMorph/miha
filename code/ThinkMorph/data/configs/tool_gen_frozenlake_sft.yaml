@@ -1,0 +1,20 @@
+unified_segments:
+  dataset_names:
+  - tool_gen_frozenlake_train
+  image_mode: vae_vit
+  # Enable conditional dropout flags. The launch script keeps text/ViT at 0
+  # and drops only non-target VAE conditioning with probability 0.3.
+  enable_cfg: true
+  image_transform_args:
+    image_stride: 16
+    max_image_size: 384
+    min_image_size: 192
+  vit_image_transform_args:
+    image_stride: 14
+    max_image_size: 224
+    min_image_size: 224
+  is_mandatory: true
+  # The registered directory contains the tool and native-generation files.
+  num_used_data:
+  - 2
+  weight: 1

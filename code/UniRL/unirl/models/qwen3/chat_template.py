@@ -1,0 +1,100 @@
+"""Qwen3ChatTemplateStage — conversations or batched text → AR conditions."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional, Sequence, Union
+
+import torch
+
+from unirl.models.types.conversations import build_text_messages
+from unirl.models.types.embedding import EmbedStage
+from unirl.types.conditions import TextTokenCondition
+from unirl.types.primitives import Texts
+from unirl.types.sample import Turn
+
+from .bundle import Qwen3Bundle
+from .conditions import Qwen3ARConditions
+
+Qwen3ChatInput = Union[List[Turn], Texts]
+
+
+class Qwen3ChatTemplateStage(EmbedStage[Qwen3ChatInput, Qwen3ARConditions]):
+    """Apply the Qwen3 chat template, right-pad in batch, return AR conditions."""
+
+    def __init__(
+        self,
+        bundle: Qwen3Bundle,
+        *,
+        system_instruction: Optional[str] = None,
+        max_prompt_length: int = 4096,
+        enable_thinking: bool = False,
+    ) -> None:
+        self.bundle = bundle
+        self.system_instruction = system_instruction
+        self.max_prompt_length = int(max_prompt_length)
+        self.enable_thinking = bool(enable_thinking)
+
+    def embed(self, value: Qwen3ChatInput) -> Qwen3ARConditions:
+        """Render one chat conversation per row and pack it into AR conditions."""
+        turns = [Turn(role="user", content=value)] if isinstance(value, Texts) else value
+        if not turns:
+            raise ValueError("Qwen3ChatTemplateStage.embed: expected at least one conversation turn.")
+        return self.embed_messages(build_text_messages(turns, self.system_instruction))
+
+    def embed_messages(
+        self,
+        conversations: Sequence[Sequence[Dict[str, Any]]],
+        *,
+        tools: Optional[Sequence[Optional[Sequence[Dict[str, Any]]]]] = None,
+    ) -> Qwen3ARConditions:
+        """Render OpenAI-style histories and pack them as generation conditions."""
+        if not conversations:
+            raise ValueError("Qwen3ChatTemplateStage.embed_messages: empty conversation batch.")
+        if tools is None:
+            tools = [None] * len(conversations)
+        if len(tools) != len(conversations):
+            raise ValueError(
+                "Qwen3ChatTemplateStage.embed_messages: tools and conversations batch sizes differ "
+                f"({len(tools)} != {len(conversations)})."
+            )
+
+        tokenizer = self.bundle.tokenizer
+        device = self.bundle.device
+        per_sample_ids: List[torch.Tensor] = []
+        for messages, sample_tools in zip(conversations, tools):
+            ids = tokenizer.apply_chat_template(
+                messages,
+                tools=sample_tools,
+                add_generation_prompt=True,
+                enable_thinking=self.enable_thinking,
+                tokenize=True,
+                return_tensors="pt",
+                return_dict=False,
+                truncation=False,
+            )
+            ids = ids[0]
+            if ids.shape[0] > self.max_prompt_length:
+                ids = ids[-self.max_prompt_length :]
+            per_sample_ids.append(ids.to(device=device, dtype=torch.long))
+
+        max_len = max(int(t.shape[0]) for t in per_sample_ids)
+        pad_id = tokenizer.pad_token_id
+        if pad_id is None:
+            raise RuntimeError(
+                "Qwen3ChatTemplateStage.embed: tokenizer has no pad_token_id; "
+                "Qwen3Bundle.from_config sets pad_token=eos_token when absent — "
+                "check the bundle was constructed via from_config."
+            )
+
+        batch = len(per_sample_ids)
+        input_ids = torch.full((batch, max_len), pad_id, dtype=torch.long, device=device)
+        attention_mask = torch.zeros((batch, max_len), dtype=torch.long, device=device)
+        for i, t in enumerate(per_sample_ids):
+            n = int(t.shape[0])
+            input_ids[i, :n] = t
+            attention_mask[i, :n] = 1
+
+        return Qwen3ARConditions(prompt=TextTokenCondition(input_ids=input_ids, attention_mask=attention_mask))
+
+
+__all__ = ["Qwen3ChatTemplateStage"]

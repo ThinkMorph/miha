@@ -1,0 +1,216 @@
+"""v2 full-weight tensor-payload sync (COLOCATE)."""
+
+from __future__ import annotations
+
+from typing import Any, Optional
+
+from unirl.distributed.group.dispatch import Dispatch, distributed
+from unirl.distributed.weight_sync.full.base import FullWeightSync
+
+
+class TensorWeightSync(FullWeightSync):
+    """Colocate full-weight sync via serialized tensor payloads."""
+
+    def __init__(self, *, backend: Any, rollout: Any, **kwargs: Any) -> None:
+        super().__init__(backend=backend, **kwargs)
+        self._rollout = rollout
+
+    @distributed(dispatch_mode=Dispatch.BROADCAST)
+    def sync(self) -> None:
+        """Serialize each bucket and load it into the local engine."""
+        import torch
+
+        ri = self.rank_info
+        tp_size = ri.tp_size if ri is not None else 1
+        is_tp_zero = ri is None or ri.tp_rank == 0
+
+        receiver = getattr(self._rollout, "tensor_weight_sync_target", self._rollout)
+        rollout_mod = type(receiver).__module__
+        use_sglang = "sglang" in rollout_mod and "vllm" not in rollout_mod
+        if use_sglang:
+            try:
+                from sglang.srt.utils.common import MultiprocessingSerializer
+                from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
+                from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
+            except ImportError as exc:
+                raise ImportError(
+                    "TensorWeightSync requires SGLang's native serializer, reductions, "
+                    "and tensor bucket classes for an SGLang rollout; falling back to "
+                    "sgl_compat would produce a SafeUnpickler-incompatible payload."
+                ) from exc
+        else:
+            from unirl.distributed.weight_sync.transfer.sgl_compat import (
+                FlattenedTensorBucket,
+                MultiprocessingSerializer,
+                monkey_patch_torch_reductions,
+            )
+
+        monkey_patch_torch_reductions()
+
+        dist_ready = self._dist_ready()
+        fanout = int(getattr(receiver, "weight_payload_fanout", tp_size))
+        sglang_tp_fanout = use_sglang and fanout > 1
+        participates_in_sglang_tp = sglang_tp_fanout and dist_ready
+
+        for bucket, is_last in self._iter_buckets():
+            by_dtype: dict = {}
+            for name, tensor in bucket:
+                by_dtype.setdefault(tensor.dtype, []).append((name, tensor))
+            del name, tensor
+
+            if not is_tp_zero and not participates_in_sglang_tp:
+                del by_dtype, bucket
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                continue
+
+            groups = list(by_dtype.values())
+            n_dtypes = len(groups)
+            for i, grouped in enumerate(groups):
+                flush = self._flush_cache and is_last and i == n_dtypes - 1
+                payload_keepalive = None
+                if sglang_tp_fanout:
+                    if dist_ready:
+                        local_payload: Optional[str] = None
+                        serialization_error: Optional[str] = None
+                        try:
+                            local_payload = self._serialize_payload(
+                                grouped,
+                                FlattenedTensorBucket,
+                                MultiprocessingSerializer,
+                            )
+                        except BaseException as exc:
+                            serialization_error = f"{type(exc).__name__}: {exc}"
+                        payload_per_rank = self._gather_sglang_tp_payloads(
+                            local_payload,
+                            local_error=serialization_error,
+                            rank_info=ri,
+                            tp_size=tp_size,
+                        )
+                    else:
+                        if not torch.cuda.is_available() or torch.cuda.device_count() < fanout:
+                            raise RuntimeError(
+                                "TensorWeightSync cannot build SGLang TP payloads in this process: "
+                                f"fanout={fanout}, visible_cuda_devices={torch.cuda.device_count() if torch.cuda.is_available() else 0}. "
+                                "Run under the distributed TP layout so each TP rank exports its local CUDA IPC payload, "
+                                "or use CkptEngineIPCWeightSync for SGLang TP colocate sync."
+                            )
+                        payload_per_rank = []
+                        payload_keepalive = []
+                        for tp_rank in range(fanout):
+                            device = torch.device("cuda", tp_rank)
+                            per_rank = [
+                                (name, tensor.to(device, non_blocking=False).contiguous()) for name, tensor in grouped
+                            ]
+                            payload_keepalive.extend(tensor for _, tensor in per_rank)
+                            payload_per_rank.append(
+                                self._serialize_payload(per_rank, FlattenedTensorBucket, MultiprocessingSerializer)
+                            )
+                elif fanout > 0:
+                    payload_per_rank = [
+                        self._serialize_payload(
+                            grouped,
+                            FlattenedTensorBucket,
+                            MultiprocessingSerializer,
+                        )
+                        for _ in range(fanout)
+                    ]
+                else:
+                    payload_per_rank = []
+
+                update_error = None
+                if is_tp_zero and payload_per_rank:
+                    try:
+                        self._rollout.update_weights_from_tensor(
+                            serialized_named_tensors=payload_per_rank,
+                            load_format="flattened_bucket",
+                            flush_cache=flush,
+                            track_prefix=self._track_prefix,
+                        )
+                    except BaseException as exc:  # keep peer ranks from hanging
+                        update_error = f"{type(exc).__name__}: {exc}"
+
+                if participates_in_sglang_tp:
+                    import torch.distributed as dist
+
+                    local = {"rank": ri.rank if ri is not None else 0, "error": update_error}
+                    gathered = [None] * dist.get_world_size()
+                    dist.all_gather_object(gathered, local)
+                    errors = [item for item in gathered if item is not None and item.get("error")]
+                    if errors:
+                        first = errors[0]
+                        raise RuntimeError(
+                            f"TensorWeightSync: rollout update failed on rank {first['rank']}: {first['error']}"
+                        )
+                elif update_error is not None:
+                    raise RuntimeError(f"TensorWeightSync: rollout update failed: {update_error}")
+                del payload_keepalive
+
+            # Release each gathered bucket before loading the next to avoid OOMs.
+            del groups, by_dtype, bucket
+            if torch.cuda.is_available():
+                torch.cuda.ipc_collect()
+                torch.cuda.empty_cache()
+
+    @staticmethod
+    def _serialize_payload(grouped, flat_bucket_cls, serializer_cls) -> str:
+        flat = flat_bucket_cls(named_tensors=grouped)
+        payload = {
+            "flattened_tensor": flat.get_flattened_tensor(),
+            "metadata": flat.get_metadata(),
+        }
+        try:
+            return serializer_cls.serialize(payload, output_str=True)
+        finally:
+            del payload, flat
+
+    @staticmethod
+    def _gather_sglang_tp_payloads(
+        local_payload: Optional[str],
+        *,
+        local_error: Optional[str],
+        rank_info,
+        tp_size: int,
+    ) -> list[str]:
+        import torch.distributed as dist
+
+        if rank_info is None:
+            raise RuntimeError("TensorWeightSync: distributed SGLang TP payload gather requires rank_info")
+        local = {
+            "rank": rank_info.rank,
+            "dp_rank": rank_info.dp_rank,
+            "pp_rank": rank_info.pp_rank,
+            "tp_rank": rank_info.tp_rank,
+            "payload": local_payload,
+            "error": local_error,
+        }
+        gathered = [None] * dist.get_world_size()
+        dist.all_gather_object(gathered, local)
+        errors = [item for item in gathered if item is not None and item.get("error")]
+        if errors:
+            first = errors[0]
+            raise RuntimeError(
+                f"TensorWeightSync: SGLang TP payload serialization failed on rank {first['rank']}: {first['error']}"
+            )
+        group = [
+            item
+            for item in gathered
+            if item is not None and item["dp_rank"] == rank_info.dp_rank and item["pp_rank"] == rank_info.pp_rank
+        ]
+        group.sort(key=lambda item: item["tp_rank"])
+        tp_ranks = [item["tp_rank"] for item in group]
+        if len(group) != tp_size or tp_ranks != list(range(tp_size)):
+            raise RuntimeError(
+                "TensorWeightSync: incomplete SGLang TP payload gather for "
+                f"dp_rank={rank_info.dp_rank}, pp_rank={rank_info.pp_rank}: "
+                f"expected tp ranks 0..{tp_size - 1}, got {tp_ranks}"
+            )
+        missing_payload_ranks = [item["rank"] for item in group if item.get("payload") is None]
+        if missing_payload_ranks:
+            raise RuntimeError(
+                f"TensorWeightSync: SGLang TP payload gather returned empty payloads from ranks {missing_payload_ranks}"
+            )
+        return [item["payload"] for item in group]
+
+
+__all__ = ["TensorWeightSync"]

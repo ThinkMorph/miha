@@ -1,0 +1,94 @@
+"""The backend seam contract — the ``Backend`` protocol + the wire types."""
+
+from __future__ import annotations
+
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    Optional,
+    Protocol,
+    Sequence,
+    Union,
+    runtime_checkable,
+)
+
+if TYPE_CHECKING:
+    import numpy as np
+    import torch
+    from PIL.Image import Image as PILImage
+
+EncoderOutputs = Union["torch.Tensor", Sequence["torch.Tensor"], None]
+
+MediaPayload = Union["torch.Tensor", "np.ndarray", "PILImage", tuple, list, None]
+
+
+class RawResult(Protocol):
+    """Structural view of SGLang's ``GenerationResult`` — the wire fields this engine consumes."""
+
+    trajectory_latents: Optional["torch.Tensor"]
+    trajectory_timesteps: Optional["torch.Tensor"]
+    trajectory_log_probs: Optional["torch.Tensor"]
+    aux_trajectory_latents: Optional["torch.Tensor"]
+    samples: MediaPayload
+    prompt_embeds: EncoderOutputs
+    audio_prompt_embeds: EncoderOutputs
+    pooled_prompt_embeds: EncoderOutputs
+    encoder_attention_mask: EncoderOutputs
+    negative_prompt_embeds: EncoderOutputs
+    negative_audio_prompt_embeds: EncoderOutputs
+    neg_pooled_prompt_embeds: EncoderOutputs
+    negative_attention_mask: EncoderOutputs
+
+
+@runtime_checkable
+class Backend(Protocol):
+    """The seam every ``sglang_diffusion`` collaborator reaches the runtime through."""
+
+    def generate(self, sampling_kwargs: Dict[str, Any]) -> List[RawResult]: ...
+    def prepare_latent_shape(self, *, height: int, width: int, num_frames: int, batch_size: int) -> tuple: ...
+    def release_memory(self) -> None: ...
+    def resume_memory(self) -> None: ...
+    def shutdown(self) -> None: ...
+    def ping(self) -> bool: ...
+    def update_from_tensor(
+        self,
+        *,
+        serialized_named_tensors: List[str],
+        target_modules: List[str],
+        load_format: Optional[str],
+        flush_cache: bool,
+    ) -> None: ...
+    def init_weights_group(
+        self,
+        *,
+        master_address: str,
+        master_port: int,
+        rank_offset: int,
+        world_size: int,
+        group_name: str,
+        backend: str,
+    ) -> None: ...
+    def update_from_distributed(
+        self,
+        *,
+        names: List[str],
+        dtypes: List[str],
+        shapes: List[List[int]],
+        group_name: str,
+        target_modules: List[str],
+        flush_cache: bool,
+    ) -> None: ...
+    def destroy_weights_group(self, *, group_name: str) -> None: ...
+    def set_lora(
+        self,
+        *,
+        lora_tensors: Dict[str, Any],
+        target_module: str,
+        lora_alpha: Optional[int] = None,
+    ) -> None: ...
+    def weights_checksum(self, *, module_names: List[str]) -> dict: ...
+
+
+__all__ = ["Backend", "RawResult", "EncoderOutputs", "MediaPayload"]

@@ -1,0 +1,15 @@
+# config.yaml
+task_name: "vsp"
+dataset_path: "hitsmy/AdaEval-VSP" 
+dataset_type: "hf" 
+tasks:
+  - "verify_test"  
+  - "navigation_test"  
+generation_config:
+  max_length: 2048
+  # The longest Frozen Lake 10-01 training turn is 1,409 tokens (text_only);
+  # 768 truncated it. 4096 matches V* and ThinkMorph's own VSP evaluation.
+  max_new_tokens: 4096
+  do_sample: false
+  temperature: 1.0
+num_sample: null 

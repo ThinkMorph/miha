@@ -1,0 +1,11 @@
+task_name: "aurora_depth_test"
+# The AURORA Depth500 test questions never trained on: 50 in 10-13, 5 since most moved into train on 10-20. Since 10-25 the
+# file lives in the frozen Depth folder aurora_depth500, formerly aurora_depth500_sft_1020_marked_answer_span
+# (aurora_depth500_sft_1013 was deleted); renamed aurora_depth on 10-30.
+# ADAEVAL_AURORA_DEPTH_TEST may name another test_questions.jsonl; image paths in it are relative to image_root.
+dataset_path: "/path/to/workspace/miha/code/data/unified/aurora_depth/test_questions.jsonl"
+image_root: "/path/to/workspace/mllm/data_generation/runs/aurora_depth500_1012"
+dataset_type: "unique"
+num_sample: null
+generation_config:
+  max_length: 2048

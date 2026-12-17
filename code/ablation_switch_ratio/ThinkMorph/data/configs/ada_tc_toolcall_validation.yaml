@@ -1,0 +1,17 @@
+unified_segments:
+  dataset_names:
+  - ada_tc_validation
+  image_mode: vit_only
+  enable_cfg: false
+  image_transform_args:
+    image_stride: 16
+    max_image_size: 512
+    min_image_size: 256
+  vit_image_transform_args:
+    image_stride: 14
+    max_image_size: 392
+    min_image_size: 224
+  is_mandatory: true
+  num_used_data:
+  - 1
+  weight: 1

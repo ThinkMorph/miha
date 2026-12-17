@@ -1,0 +1,19 @@
+# @package _global_
+defaults:
+  - four_task_grpo_lora_partial_1111
+  - _self_
+
+advantage_mode: route_ability
+
+route_ability:
+  alpha: 1.0
+  beta: 1.0
+  beta_outside: null
+  leave_one_out: true
+  shrink_k: 1.0
+  share_floor: 0.0
+  floor_coef: 1.0
+  floor_decay: 0.8
+  ability_rms_align: false
+  ability_rms_cap: 3.0
+  state_path: ${oc.env:CKPT_DIR}/route_share_ema.json

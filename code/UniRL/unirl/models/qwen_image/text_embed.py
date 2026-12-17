@@ -1,0 +1,101 @@
+"""QwenImageTextEmbedStage — Qwen-VL chat-template text → TextEmbedCondition."""
+
+from __future__ import annotations
+
+from typing import List
+
+import torch
+
+from unirl.models.types.embedding import EmbedStage, dedup_prompts
+from unirl.types.conditions import TextEmbedCondition
+from unirl.types.primitives import Texts
+
+from .bundle import QwenImageBundle
+
+PROMPT_TEMPLATE = (
+    "<|im_start|>system\nDescribe the image by detailing the color, shape, size, "
+    "texture, quantity, text, spatial relationships of the objects and background:"
+    "<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n"
+)
+PROMPT_TEMPLATE_START_IDX = 34
+TOKENIZER_MAX_LENGTH = 1024
+
+
+def extract_masked_hidden(hidden_states: torch.Tensor, mask: torch.Tensor) -> List[torch.Tensor]:
+    """Split padded ``[B, T, D]`` states into variable-length sample tensors."""
+    bool_mask = mask.bool()
+    valid_lengths = bool_mask.sum(dim=1)
+    selected = hidden_states[bool_mask]
+    return list(torch.split(selected, valid_lengths.tolist(), dim=0))
+
+
+class QwenImageTextEmbedStage(EmbedStage[Texts, TextEmbedCondition]):
+    """Qwen-VL chat-template text → ``TextEmbedCondition`` stage."""
+
+    def __init__(
+        self,
+        bundle: QwenImageBundle,
+        *,
+        max_sequence_length: int = 512,
+    ) -> None:
+        if max_sequence_length > TOKENIZER_MAX_LENGTH:
+            raise ValueError(
+                f"QwenImageTextEmbedStage.max_sequence_length cannot exceed "
+                f"{TOKENIZER_MAX_LENGTH} (tokenizer cap) but got {max_sequence_length}"
+            )
+        self.bundle = bundle
+        self.max_sequence_length = int(max_sequence_length)
+
+    def embed(self, p: Texts) -> TextEmbedCondition:
+        """Encode prompts into a ``TextEmbedCondition``."""
+        prompts, inverse = dedup_prompts(p.texts)
+        bundle = self.bundle
+        device = bundle.device
+        dtype = next(bundle.text_encoder.parameters()).dtype
+
+        texts = [PROMPT_TEMPLATE.format(item) for item in prompts]
+        max_length = TOKENIZER_MAX_LENGTH + PROMPT_TEMPLATE_START_IDX
+        text_inputs = bundle.tokenizer(
+            texts,
+            max_length=max_length,
+            padding=True,
+            truncation=True,
+            return_tensors="pt",
+        ).to(device)
+
+        with torch.no_grad():
+            encoder_out = bundle.text_encoder(
+                input_ids=text_inputs.input_ids,
+                attention_mask=text_inputs.attention_mask,
+                output_hidden_states=True,
+            )
+        hidden_states = encoder_out.hidden_states[-1]
+
+        split_hidden_states = extract_masked_hidden(hidden_states, text_inputs.attention_mask)
+        split_hidden_states = [item[PROMPT_TEMPLATE_START_IDX:] for item in split_hidden_states]
+        attn_mask_list = [
+            torch.ones(item.size(0), dtype=torch.long, device=item.device) for item in split_hidden_states
+        ]
+        max_seq_len = max(item.size(0) for item in split_hidden_states)
+
+        prompt_embeds = torch.stack(
+            [
+                torch.cat([item, item.new_zeros(max_seq_len - item.size(0), item.size(1))])
+                for item in split_hidden_states
+            ]
+        )
+        prompt_embeds_mask = torch.stack(
+            [torch.cat([item, item.new_zeros(max_seq_len - item.size(0))]) for item in attn_mask_list]
+        )
+
+        prompt_embeds = prompt_embeds[:, : self.max_sequence_length]
+        prompt_embeds_mask = prompt_embeds_mask[:, : self.max_sequence_length]
+        cond = TextEmbedCondition(
+            embeds=prompt_embeds.to(device=device, dtype=dtype),
+            attn_mask=prompt_embeds_mask,
+            pooled=None,
+        )
+        return cond if inverse is None else cond.select(inverse)
+
+
+__all__ = ["QwenImageTextEmbedStage", "extract_masked_hidden"]

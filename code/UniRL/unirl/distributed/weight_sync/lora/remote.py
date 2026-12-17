@@ -1,0 +1,110 @@
+"""Cross-process LoRA weight-sync: rank-0 Ray push to non-sibling engines."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, List
+
+from unirl.distributed.group.dispatch import Dispatch, Execute, distributed
+from unirl.distributed.weight_sync.lora.base import LoraWeightSyncBase
+
+logger = logging.getLogger(__name__)
+
+
+class RemoteLoraWeightSync(LoraWeightSyncBase):
+    """Cross-process LoRA push to engine(s) that are NOT same-Worker siblings."""
+
+    def __init__(self, *, backend: Any, copy: bool = False, **kwargs: Any) -> None:
+        super().__init__(backend=backend, **kwargs)
+        self._copy = bool(copy)
+        self._targets: List[tuple] = []
+
+    @distributed(dispatch_mode=Dispatch.BROADCAST, execute_mode=Execute.RANK_ZERO)
+    def set_rollout_targets(self, targets: List[tuple]) -> None:
+        """Rank 0 caches the rollout engines' ``(role_name, worker_handles)`` pairs."""
+        self._targets = [(str(role), list(workers)) for role, workers in targets]
+
+    @distributed(dispatch_mode=Dispatch.BROADCAST)
+    def extract(self) -> None:
+        """Gather the trained LoRA adapter and cache it on rank 0 (returns nothing)."""
+        self._extract_to_cache()
+
+    @distributed(dispatch_mode=Dispatch.BROADCAST)
+    def push(self) -> None:
+        """Ship the adapter cached by :meth:`extract` to every rollout engine."""
+        self._push_from_cache()
+
+    @distributed(dispatch_mode=Dispatch.BROADCAST)
+    def sync(self) -> None:
+        """:meth:`extract` + :meth:`push` in one dispatch — for the no-dance case."""
+        self._extract_to_cache()
+        self._push_from_cache()
+
+    def _extract_to_cache(self) -> None:
+        """Collective gather on every rank; rank 0 caches ``(tensors, peft_config)``."""
+        lora_tensors, peft_config = self._extract()
+        if self._my_rank == 0:
+            self._cached = (lora_tensors, peft_config)
+
+    def _push_from_cache(self) -> None:
+        """Rank 0 ships the cached adapter to the targets, keeping the cache for reuse."""
+        if self._my_rank != 0:
+            return
+        if self._cached is None:
+            raise RuntimeError("RemoteLoraWeightSync.push: call extract() (or sync()) first")
+        if not self._targets:
+            raise RuntimeError("RemoteLoraWeightSync.push: call set_rollout_targets() first")
+        # Held past the push, like LocalLoraWeightSync: the adapter only changes
+        # when the optimizer steps, so a caller that pushes again before the next
+        # step reuses it rather than reading a parked trainer. The trainer tracks
+        # that with one flag for both implementations, so they have to agree.
+        lora_tensors, peft_config = self._cached
+
+        import ray
+
+        method = "set_lora_from_tensors_copy" if self._copy else "set_lora_from_tensors"
+        refs = [
+            worker.call.remote(role, method, (self._adapter_name, lora_tensors), {"peft_config": peft_config})
+            for role, workers in self._targets
+            for worker in workers
+        ]
+        ray.get(refs)
+        logger.info(
+            "[LoRA-SYNC] rank 0: pushed %d LoRA tensors to %d engine(s) via %s (adapter=%s, track=%s)",
+            len(lora_tensors),
+            len(self._targets),
+            method,
+            self._adapter_name,
+            self._track_prefix or "<single>",
+        )
+        if self._verify:
+            from unirl.distributed.weight_sync.transfer.ipc_dispatch import UNIRL_LORA_INT_ID
+
+            exp_a, exp_b = self._expected_checksums(lora_tensors, peft_config)
+            pending = [
+                (
+                    role,
+                    worker.call.remote(role, "tp_per_stage", (), {}),
+                    worker.call.remote(role, "loaded_lora_checksums", (), {"adapter_id": UNIRL_LORA_INT_ID}),
+                )
+                for role, workers in self._targets
+                for worker in workers
+            ]
+            for role, topology_ref, loaded_ref in pending:
+                topology, loaded = ray.get([topology_ref, loaded_ref])
+                self._assert_loaded(
+                    exp_a,
+                    exp_b,
+                    loaded,
+                    topology=topology,
+                    label=f"engine {role!r}",
+                )
+            logger.info(
+                "[LoRA-SYNC] rank 0: verify OK across %d engine(s) (%d lora_A / %d lora_B layers match)",
+                len(self._targets),
+                len(exp_a),
+                len(exp_b),
+            )
+
+
+__all__ = ["RemoteLoraWeightSync"]

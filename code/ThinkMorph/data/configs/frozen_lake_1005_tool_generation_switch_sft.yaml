@@ -1,0 +1,21 @@
+# Frozen Lake 1005, one complete trajectory per device forward; preserve every observation.
+unified_segments:
+  image_mode: vae_vit
+  enable_cfg: false
+  image_transform_args:
+    image_stride: 16
+    max_image_size: 384
+    min_image_size: 192
+  vit_image_transform_args:
+    image_stride: 14
+    max_image_size: 224
+    min_image_size: 224
+  cycle_shuffle: true
+  row_level_pool: true
+  num_used_data:
+  - 1
+  weight: 1
+  dataset_names:
+  - frozen_lake_1005_tool_generation_switch_train
+  is_mandatory: true
+  exact_epoch: true

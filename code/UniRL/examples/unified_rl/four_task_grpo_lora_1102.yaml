@@ -1,0 +1,194 @@
+# @package _global_
+# Four-task RL validation run (11-02), from the joint SFT's epoch 1 (joint_1026 step 487; user 11-02). Same model,
+# rollout harness and reward as four_task_grpo_lora_smoke.yaml; settings decided 11-02:
+#   - questions: all 1,740 of data/unified/rl_1101/prompts_all.jsonl drawn at random (AdaReasoner/verl: one shuffled
+#     pool, no per-task quota), 16 a rollout x 8 samples = 128 trajectories, 32 per GPU on 4 GPUs;
+#   - each task keeps its own system prompt (a unified prompt is for the next SFT);
+#   - two optimizer updates a rollout over its two halves (64 trajectories each; UniRL's BAGEL recipe also runs 2,
+#     AdaReasoner 4); the second update's importance ratio shows how far one update moves the policy;
+#   - lr 1e-5 constant: AdaReasoner's full-parameter 1e-6 x ~10 for LoRA (Thinking Machines / Biderman et al.), and
+#     UniRL's BAGEL LoRA 3e-5 at 512 a update scaled by sqrt(64/512);
+#   - clip 0.2 / 0.28 (DAPO clip-higher), KL 0, entropy 0;
+#   - truncated trajectories (context past 40,960) keep reward 0 in their group but leave the loss (DAPO overlong
+#     filtering);
+#   - gradients all-reduced once per update (defer_grad_sync), one trajectory per forward + backward.
+# Environment: as the smoke, with RL_PROMPTS = data/unified/rl_1101/prompts_all.jsonl; UNIRL_RL_METRICS = per-rollout
+# task metrics (JSON lines). Resume: +load_dir=<ckpt_dir>/checkpoint-N (num_rollouts is the total budget).
+
+num_devices: 4
+devices_per_node: ${num_devices}  # one node (DevicePool defaults to 8 a node)
+batch_size: 16                  # prompts per rollout; x 8 samples = 128 trajectories, 32 per GPU
+num_rollouts: 50
+weight_sync_interval: 1         # no-op trainside
+
+adv_normalization_scope: group
+normalize_adv_by_std: true
+advantage_mode: grpo
+
+eval_interval: 0                # evaluation: merge the LoRA and run the AdaEval pass@k runner
+save_interval: 2                # the session script keeps every 10th and the latest
+save_dir: ${oc.env:CKPT_DIR}
+save_mode: auto                 # LoRA-only checkpoints
+
+logging:
+  report_to_wandb: false
+  project_name: unified_rl
+  run_name: null
+  entity: null
+  tags: [thinkmorph, four_task, grpo, lora, adaeval, validation]
+
+bundle:
+  _target_: unirl.models.thinkmorph_bagel.bundle.ThinkMorphBagelBundle.from_config
+  config:
+    _target_: unirl.models.thinkmorph_bagel.config.ThinkMorphBagelConfig
+    base_model_dir: ${oc.env:BAGEL_BASE}
+    checkpoint: ${oc.env:POLICY_CKPT}
+    thinkmorph_root: ${oc.env:THINKMORPH_ROOT}
+    adareasoner_root: ${oc.env:ADAREASONER_ROOT}
+    model_precision: bf16
+    vae_posterior_mean: true
+    use_lora: true
+
+pipeline:
+  _target_: unirl.models.thinkmorph_bagel.pipeline.ThinkMorphPipeline
+
+backend:
+  _target_: unirl.train.backend.fsdp.FSDPBackend
+  block_class_names: ["Qwen2MoTDecoderLayer"]
+  trainable_attr: transformer
+  fsdp_cfg:
+    _target_: unirl.train.configs.FSDPConfig
+    param_dtype: bf16
+    master_dtype: fp32          # fp32 LoRA master + Adam states
+    cpu_offload: false
+    mixed_precision: true
+    fsdp_mode: no_shard         # every GPU keeps the whole model: the rollout decodes without all-gathers
+    reshard_after_forward: false
+    activation_checkpointing: true
+    use_torch_compile: false
+    root_wrap: false            # BAGEL calls embed_tokens / lm_head / forward_inference outside a root forward
+    ignore_frozen_params: true  # the frozen base stays plain tensors: one copy, not FSDP's sharded + unsharded two
+    defer_grad_sync: true       # all-reduce the LoRA gradients once per update, on its last micro-batch
+  optimizer_cfg:
+    _target_: unirl.train.backend.base.OptimizerConfig
+    learning_rate: 1.0e-5       # AdaReasoner's full-parameter 1e-6, x10 for LoRA
+    adam_beta1: 0.9
+    adam_beta2: 0.999
+    adam_epsilon: 1.0e-8
+    weight_decay: 0.0
+  scheduler_cfg:
+    _target_: unirl.train.backend.base.LrSchedulerConfig
+    type: constant
+    warmup_steps: 0
+    total_steps: 1000
+  lora_cfg:
+    _target_: unirl.train.configs.LoraConfig
+    rank: 64
+    alpha: 128
+    dropout: 0.0
+    bias: none
+    task_type: FEATURE_EXTRACTION
+    target_modules:             # und experts (unirl.models.bagel.config.BAGEL_UND_LORA_TARGETS); not *_moe_gen
+      - self_attn.q_proj
+      - self_attn.k_proj
+      - self_attn.v_proj
+      - self_attn.o_proj
+      - mlp.gate_proj
+      - mlp.up_proj
+      - mlp.down_proj
+
+rollout:
+  _target_: unirl.rollout.engine.adaeval.engine.AdaEvalRolloutEngine
+  question_store: ${oc.env:RL_QUESTIONS}
+  batch_size: 32                # trajectories decoded together per GPU (all of a rank's rows)
+  max_batched_images: 8
+  temperature: 1.0
+  controller_addr: ${oc.env:ADAEVAL_CONTROLLER}   # Point (Frozen Lake) runs on Molmo behind it
+  seed: 20261031
+  mask_truncated_loss: true     # DAPO overlong filtering
+  balance_rows: true            # 11-03: workers swap rows so each decodes 2 samples of every prompt (no idle tail)
+  concurrent_tasks: true        # 11-03: a worker's task groups decode in one batch, round by round (not one by one)
+  max_replay_tokens: 40960      # a question ends (truncated) before a round that could pass 40k context tokens, so
+                                # one trajectory's training forward fits on an H100 next to the model and Point
+  tasks:                        # each as its evaluation runs it (protocol, tools, 12 rounds, 2048 tokens a round)
+    depth:
+      adaeval_task: hardblink_depth   # generation config and final-answer extraction of this AdaEval task
+      protocol: aurora_depth_1013
+      tools: [EstimateDepth]
+      crop_coordinate_mode: relative_0_1
+      max_rounds: 12
+      max_new_tokens: 2048
+      runaway_stop: [32, 12, 0.01]
+    frozen_lake:
+      adaeval_task: vsp
+      protocol: frozen_lake_1001
+      tools: [Point, Draw2DPath]
+      crop_coordinate_mode: relative_0_1
+      max_rounds: 12
+      max_new_tokens: 2048
+      runaway_stop: [32, 12, 0.01]
+    visual_search:
+      adaeval_task: vstar
+      protocol: four_mode_0917
+      tools: [Crop]
+      crop_coordinate_mode: relative_0_1
+      max_rounds: 12
+      max_new_tokens: 2048
+      runaway_stop: [32, 12, 0.01]
+    jigsaw:
+      adaeval_task: vispuzzle
+      protocol: jigsaw_1006
+      tools: [DetectBlackArea, InsertImage, RearrangeTiles]
+      crop_coordinate_mode: relative_0_1
+      max_rounds: 12
+      max_new_tokens: 2048
+      runaway_stop: [32, 12, 0.01]
+
+reward:
+  _target_: unirl.reward.service.RewardService
+  backend:
+    _target_: unirl.reward.local.adaeval.AdaEvalRewardScorer
+    base_device: cpu
+    config:
+      _target_: unirl.reward.local.adaeval.AdaEvalRewardSpec
+      thinkmorph_root: ${oc.env:THINKMORPH_ROOT}
+      adareasoner_root: ${oc.env:ADAREASONER_ROOT}
+
+algorithm:
+  _target_: unirl.algorithms.grpo.GRPO
+  stage_attr: ar
+  clip_range: 0.2
+  clip_range_high: 0.28
+  clip_schedule: constant
+  loss_agg_mode: token-mean
+  horizon: 16384
+  old_logp_source: replay       # recompute pi_old with the training forward: ratio exactly 1 on step one
+  conditions_cls:
+    _target_: hydra.utils.get_class
+    path: unirl.models.thinkmorph_bagel.conditions.ThinkMorphTrajectoryConditions
+  sampling_temperature: 1.0
+
+stack:
+  _target_: unirl.train.stack.TrainStack
+  micro_batch_size: 1           # one trajectory per forward + backward
+  max_grad_norm: 1.0
+  num_updates_per_batch: 2      # the rollout's two halves, one optimizer step each
+
+data_source:
+  _target_: unirl.data.data_source.MultimodalRLDataSource
+  args:
+    run:
+      data_path: ${oc.env:RL_PROMPTS}
+      eval_data_path: null
+      seed: 20261102
+      shuffle: true
+    algorithm:
+      prompts_per_rollout: ${batch_size}
+
+sampling:
+  _target_: unirl.types.sampling.ARSamplingParams
+  samples_per_prompt: 8
+  temperature: 1.0
+  top_p: 1.0
+  top_k: 0
+  max_new_tokens: 2048          # per round; the trajectory is bounded by max_rounds and the 16k replay pack

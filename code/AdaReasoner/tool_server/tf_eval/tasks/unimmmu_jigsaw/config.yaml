@@ -1,0 +1,10 @@
+task_name: "unimmmu_jigsaw"
+# Uni-MMMU Jigsaw (lmms-lab-eval/UniMMMU jigsaw/test-00000-of-00001.parquet, 150 questions) for Jigsaw 10-06
+# checkpoints; see tool_server/unimmmu_eval.py. ADAEVAL_UNIMMMU_JIGSAW_DATASET may name a local copy of that parquet;
+# otherwise the pinned revision is fetched through the Hugging Face cache.
+dataset_path: "lmms-lab-eval/UniMMMU"
+dataset_type: "unique"
+num_sample: null
+generation_config:
+  max_length: 2048
+  temperature: 0.0

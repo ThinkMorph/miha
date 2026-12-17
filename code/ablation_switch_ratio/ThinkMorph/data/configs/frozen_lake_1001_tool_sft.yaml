@@ -1,0 +1,23 @@
+# Frozen Lake 10-01 tool-only route (frozen_lake_sft_1001/tool_only, one Parquet
+# file). Image/transform settings as in visual_search_0917_tool_sft.yaml. Its 38
+# row groups are not a multiple of the 4 ranks, so the pool is sharded by row
+# (row_level_pool) and no row group is dropped per epoch.
+unified_segments:
+  dataset_names:
+  - frozen_lake_1001_tool_only_train
+  image_mode: vae_vit
+  enable_cfg: true
+  image_transform_args:
+    image_stride: 16
+    max_image_size: 384
+    min_image_size: 192
+  vit_image_transform_args:
+    image_stride: 14
+    max_image_size: 224
+    min_image_size: 224
+  is_mandatory: true
+  cycle_shuffle: true
+  row_level_pool: true
+  num_used_data:
+  - 1
+  weight: 1
