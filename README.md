@@ -1,16 +1,25 @@
-# ThinkMorph-MiHa: Unifying Visual Imagination and Tool Use for Visual Reasoning
+<h1 align="center">Mind and Hand: Unifying Visual Imagination and Tool Use for Visual Reasoning</h1>
 
-Training and evaluation code for the paper *Mind and Hand: Unifying Visual Imagination and Tool Use for Visual Reasoning*.
+<p align="center">
+  <img src="https://img.shields.io/badge/ThinkMorph--MiHa-Paper%20(coming%20soon)-red?logo=arxiv&logoColor=red" alt="Paper (coming soon)"/>
+  <img src="https://img.shields.io/badge/ThinkMorph--MiHa-Models%20(coming%20soon)-yellow?logo=huggingface&logoColor=yellow" alt="Models (coming soon)"/>
+  <img src="https://img.shields.io/badge/ThinkMorph--MiHa-Datasets%20(coming%20soon)-yellow?logo=huggingface&logoColor=yellow" alt="Datasets (coming soon)"/>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue" alt="License: Apache 2.0"/></a>
+</p>
 
-Xinkun Wang\*, Linjie Li\*, Jiawei Gu\*, Ranjay Krishna† (\*equal contribution, †corresponding author)
+<p align="center">
+  <img src="assets/teaser.png" width="100%" alt="People imagine (mind) and act (hand). Prior models have only one of the two. ThinkMorph-MiHa has both and switches when one fails."/>
+</p>
 
-## News
+🌟 This is the official repository of **ThinkMorph-MiHa**, with the code for training and evaluation.
+
+## 💥 News
 
 - **[2026.12]** The code is released. The paper, models and datasets will be linked here soon.
 
-## About
+## 👀 About ThinkMorph-MiHa
 
-ThinkMorph-MiHa (Mind and Hand) is a single model that answers a visual question through one of four routes:
+People solve visual problems by imagining (mind) and by acting (hand), and move between the two. **ThinkMorph-MiHa** (Mind and Hand) is a single model that learns both: it can generate intermediate images itself or call tools that return images, and it switches to the other when one fails. It also learns to answer directly and to reason in text.
 
 | Route | What the model does |
 | --- | --- |
@@ -19,7 +28,7 @@ ThinkMorph-MiHa (Mind and Hand) is a single model that answers a visual question
 | `tool` | Calls tools that return images, such as a crop, a depth map or a drawn path |
 | `image_editing` | Generates the intermediate images itself |
 
-Every route is demonstrated on the same questions, and a small share of the training trajectories switch to the other visual route when the first one fails.
+Every route is demonstrated on the same questions, so that the choice of route is not tied to the dataset a question comes from. A small share of the training trajectories also switch to the other visual route when the first one fails.
 
 The model is trained from [BAGEL-7B-MoT](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT) in two stages, on four tasks (Frozen Lake, Visual Search, Depth and Jigsaw):
 
@@ -28,18 +37,9 @@ The model is trained from [BAGEL-7B-MoT](https://huggingface.co/ByteDance-Seed/B
 | 1. Supervised fine-tuning (MiHa-SFT) | 31,953 trajectories on 7,217 questions | `scripts/train_sft.sh` | `code/ThinkMorph/data/configs/miha_sft.yaml` |
 | 2. Reinforcement learning with a final-answer reward (MiHa-RL) | 12,178 questions | `scripts/train_rl.sh` | `code/UniRL/examples/unified_rl/miha_rl.yaml` |
 
-## Layout
+## 🔥 Quick Start
 
-| Path | Content |
-|---|---|
-| `scripts/` | Data preparation, SFT, RL and evaluation entry points |
-| `code/ThinkMorph/` | Model, SFT trainer and data loaders |
-| `code/AdaReasoner/tool_server/` | Tools, tool services and benchmark harness, used by evaluation and RL |
-| `code/UniRL/` | RL trainer; the MiHa config is `examples/unified_rl/miha_rl.yaml` |
-| `code/ablation_switch_ratio/` | Ablation on the share of switching trajectories |
-| `code/scripts/` | Evaluation runner that `scripts/eval.sh` calls, with tests in `tests/` |
-
-## Installation
+### 1. Set up the environments
 
 ```bash
 git clone https://github.com/ThinkMorph/miha.git
@@ -58,7 +58,7 @@ pip install -r requirements/rl.txt
 
 The RL environment also needs a C compiler, which Triton uses to build its GPU kernels.
 
-## Data and models
+### 2. Download the models
 
 Download the base model and the model that serves the `Point` tool, which RL and the VSP benchmark use. The `hf` command comes with the RL environment:
 
@@ -66,6 +66,8 @@ Download the base model and the model that serves the `Point` tool, which RL and
 hf download ByteDance-Seed/BAGEL-7B-MoT --local-dir models/BAGEL-7B-MoT
 hf download allenai/Molmo-7B-D-0924 --local-dir models/Molmo-7B-D-0924
 ```
+
+### 3. Prepare the data
 
 The training data will be released soon. With the dataset in `release/` (folders `sft/`, `rl/` and `system_prompts/`), run:
 
@@ -77,7 +79,9 @@ python scripts/prepare_data.py rl  --release release --out data/rl
 
 The first command prepares the joint data of MiHa-SFT, the second the data of one task, and the third the RL questions. The tasks are `depth`, `frozen_lake`, `jigsaw` and `visual_search`.
 
-## Supervised fine-tuning
+## 🚀 Training
+
+### Supervised fine-tuning
 
 ```bash
 export BASE_MODEL=models/BAGEL-7B-MoT
@@ -89,7 +93,7 @@ DATA_DIR=data/visual_search OUTPUT_DIR=runs/vs_tool  scripts/train_sft.sh task t
 
 `joint` trains MiHa-SFT on all four tasks. `task` trains a multi-route model on one task, and a route name (`nothink`, `text_reasoning`, `tool` or `image_editing`) restricts it to a single route. Weights are written to `OUTPUT_DIR/checkpoints/<step>/model.safetensors`. Run the script without arguments to list its options.
 
-## Reinforcement learning
+### Reinforcement learning
 
 ```bash
 conda activate miha-rl
@@ -100,7 +104,7 @@ TOOL_PYTHON=$(conda run -n miha which python) scripts/train_rl.sh
 
 The script starts the tool services, then trains LoRA adapters with GRPO on a binary final-answer reward. Extra arguments override the config, for example `num_rollouts=50`. Checkpoints are written to `OUTPUT_DIR/checkpoints/checkpoint-<n>/checkpoint.pt`, and a rerun with the same `OUTPUT_DIR` continues from the newest one.
 
-## Evaluation
+## 📊 Evaluation
 
 ```bash
 conda activate miha
@@ -117,11 +121,18 @@ This runs VSP (navigation), V\*, HardBLINK, VisPuzzle and BLINK-J, sampling one 
 - To run some benchmarks only, name them: `scripts/eval.sh vstar blink_j`.
 - To score each route separately, add `-- --retry-routes tool_only,image_editing`, which resamples each question until every listed route has appeared.
 
-## License
+## 📁 Repository Structure
 
-The code is under [Apache-2.0](LICENSE). Some vendored files keep their own terms, including DiT-derived utilities under CC BY-NC 4.0; see [third-party notices](THIRD_PARTY_NOTICES.md). Models and datasets carry their own terms.
+| Path | Content |
+|---|---|
+| `scripts/` | Data preparation, SFT, RL and evaluation entry points |
+| `code/ThinkMorph/` | Model, SFT trainer and data loaders |
+| `code/AdaReasoner/tool_server/` | Tools, tool services and benchmark harness, used by evaluation and RL |
+| `code/UniRL/` | RL trainer; the MiHa config is `examples/unified_rl/miha_rl.yaml` |
+| `code/ablation_switch_ratio/` | Ablation on the share of switching trajectories |
+| `code/scripts/` | Evaluation runner that `scripts/eval.sh` calls, with tests in `tests/` |
 
-## Citation
+## ✍️ Citation
 
 ```bibtex
 @article{wang2026miha,
@@ -131,6 +142,10 @@ The code is under [Apache-2.0](LICENSE). Some vendored files keep their own term
 }
 ```
 
-## Acknowledgements
+## 📄 License
+
+The code is under [Apache-2.0](LICENSE). Some vendored files keep their own terms, including DiT-derived utilities under CC BY-NC 4.0; see [third-party notices](THIRD_PARTY_NOTICES.md). Models and datasets carry their own terms.
+
+## 🙏 Acknowledgements
 
 This code builds on [BAGEL](https://github.com/ByteDance-Seed/Bagel), [ThinkMorph](https://github.com/ThinkMorph/ThinkMorph), [AdaReasoner](https://github.com/ssmisya/AdaReasoner) and [UniRL](https://github.com/Tencent-Hunyuan/UniRL).
