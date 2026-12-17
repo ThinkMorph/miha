@@ -1,7 +1,7 @@
 <h1 align="center">Mind and Hand: Unifying Visual Imagination and Tool Use for Visual Reasoning</h1>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/ThinkMorph--MiHa-Paper%20(coming%20soon)-red?logo=arxiv&logoColor=red" alt="Paper (coming soon)"/>
+  <a href="https://arxiv.org/abs/2612.27115"><img src="https://img.shields.io/badge/ThinkMorph--MiHa-Paper-red?logo=arxiv&logoColor=red" alt="ThinkMorph-MiHa Paper on arXiv"/></a>
   <img src="https://img.shields.io/badge/ThinkMorph--MiHa-Models%20(coming%20soon)-yellow?logo=huggingface&logoColor=yellow" alt="Models (coming soon)"/>
   <img src="https://img.shields.io/badge/ThinkMorph--MiHa-Datasets%20(coming%20soon)-yellow?logo=huggingface&logoColor=yellow" alt="Datasets (coming soon)"/>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue" alt="License: Apache 2.0"/></a>
@@ -15,7 +15,7 @@
 
 ## News
 
-- **[2026.12]** The code is released. The paper, models and datasets will be linked here soon.
+- **[2026.12]** The [paper](https://arxiv.org/abs/2612.27115) and the code are released. The models and datasets will be linked here soon.
 
 ## About ThinkMorph-MiHa
 
@@ -136,9 +136,10 @@ This runs VSP (navigation), V\*, HardBLINK, VisPuzzle and BLINK-J, sampling one 
 
 ```bibtex
 @article{wang2026miha,
-  title  = {Mind and Hand: Unifying Visual Imagination and Tool Use for Visual Reasoning},
-  author = {Wang, Xinkun and Li, Linjie and Gu, Jiawei and Krishna, Ranjay},
-  year   = {2026}
+  title   = {Mind and Hand: Unifying Visual Imagination and Tool Use for Visual Reasoning},
+  author  = {Wang, Xinkun and Li, Linjie and Gu, Jiawei and Krishna, Ranjay},
+  journal = {arXiv preprint arXiv:2612.27115},
+  year    = {2026}
 }
 ```
 
