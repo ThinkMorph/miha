@@ -3,8 +3,8 @@ defaults:
   - four_task_grpo_lora_partial_1111
   - _self_
 
-batch_size: 16
-num_rollouts: 150
+batch_size: 128
+num_rollouts: 100
 save_interval: 5
 
 logging:
@@ -24,12 +24,12 @@ rollout:
   image_reserve_gib: 16
   round_reserve_gib: 14
   partial_rollout:
-    target_groups: 16
+    target_groups: 64
     samples_per_prompt: 16
     open_cap: 24
 
 stack:
-  num_updates_per_batch: 1
+  num_updates_per_batch: 8
   micro_planner:
     _target_: unirl.models.thinkmorph_bagel.planner.ReplayTokenPlanner
     token_budget: 40960
